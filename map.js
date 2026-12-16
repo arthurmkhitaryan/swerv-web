@@ -13,7 +13,7 @@ function palette() {
   return {
     bg: v('--map-bg'), fill: [v('--rd-0'), v('--rd-1'), v('--rd-2'), v('--rd-3'), v('--rd-4'), v('--rd-5'), v('--rd-6')],
     casing: v('--rd-case'), label: v('--map-label'), halo: v('--map-bg'), ink: v('--ink'), card: v('--card'), accent: v('--accent'),
-    speed: [v('--jam'), v('--heavy'), v('--dense'), v('--free')], me: v('--me'), plan: v('--plan')
+    speed: [v('--jam'), v('--heavy'), v('--dense'), v('--free')], me: v('--me'), plan: v('--plan'), route: v('--route'), alt: v('--route-alt')
   };
 }
 
@@ -25,7 +25,7 @@ class CityMapView {
     this.canvas.setAttribute('aria-label', opts.label || 'Карта Еревана');
     el.appendChild(this.canvas);
     this.zoom = 14.6; this.lat = 40.1792; this.lon = 44.5133;
-    this.plan = null; this.track = null; this.markers = []; this.tracks = [];
+    this.plan = null; this.track = null; this.markers = []; this.tracks = []; this.routes = []; this.bubbles = [];
     this.pointers = new Map(); this.follow = false;
     const zb = document.createElement('div'); zb.className = 'zoom';
     zb.innerHTML = '<button type="button" aria-label="Приблизить">+</button><button type="button" aria-label="Отдалить">−</button>';
@@ -107,6 +107,10 @@ class CityMapView {
       const p = this.pointers.get(e.pointerId); if (!p) return;
       this.pointers.delete(e.pointerId); this.pinch = null;
       const moved = Math.hypot(e.offsetX - p.x0, e.offsetY - p.y0);
+      if (moved < 8 && Date.now() - p.t < 500 && this.pointers.size === 0 && this.opts.onRoute && this.routes.length) {
+        const i = this.routeAt(e.offsetX, e.offsetY);
+        if (i >= 0) { this.opts.onRoute(i); return; }
+      }
       if (moved < 8 && Date.now() - p.t < 500 && this.pointers.size === 0 && this.opts.onTap) {
         const [la, lo] = this.toLatLon(e.offsetX, e.offsetY); this.opts.onTap(la, lo);
       }
@@ -114,6 +118,21 @@ class CityMapView {
     c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
     c.addEventListener('wheel', e => { e.preventDefault(); this.zoomBy(-e.deltaY / 300, e.offsetX, e.offsetY); }, { passive: false });
     c.addEventListener('dblclick', e => this.zoomBy(1, e.offsetX, e.offsetY));
+  }
+  /** Какой вариант маршрута под пальцем: сначала подпись со временем, потом линия ближе 22 px. */
+  routeAt(x, y) {
+    for (const b of this.bubbles) if (x >= b.x - 6 && x <= b.x + b.w + 6 && y >= b.y - 6 && y <= b.y + b.h + 6) return b.i;
+    let best = -1, bd = 22;
+    this.routes.forEach((r, i) => {
+      const L = r.line;
+      for (let k = 2; k < L.length; k += 2) {
+        const [x0, y0] = this.toScreen(L[k - 2], L[k - 1]), [x1, y1] = this.toScreen(L[k], L[k + 1]);
+        const dx = x1 - x0, dy = y1 - y0, q = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / Math.max(1e-6, dx * dx + dy * dy)));
+        const d = Math.hypot(x - x0 - q * dx, y - y0 - q * dy);
+        if (d < bd || (d === bd && r.selected)) { bd = d; best = i; }
+      }
+    });
+    return best;
   }
   pinchState() {
     const [a, b] = [...this.pointers.values()];
@@ -222,9 +241,40 @@ class CityMapView {
       this.line(ctx, this.plan, 9, P.bg);
       this.line(ctx, this.plan, 5, P.plan);
     }
+    this.drawRoutes(ctx, P);
     for (const t of this.tracks) this.drawTrack(ctx, t, P, 4.5);
     this.drawTrack(ctx, this.track, P, 6);
     for (const m of this.markers) this.drawMarker(ctx, m, P);
+    this.drawBubbles(ctx, P);
+  }
+  /** Варианты маршрута, как в навигаторе: другие серым под выбранным, выбранный цветом, пробки по своим поездкам поверх. */
+  drawRoutes(ctx, P) {
+    const rs = this.routes; if (!rs.length) return;
+    const order = rs.map((r, i) => i).sort((a, b) => (rs[a].selected ? 1 : 0) - (rs[b].selected ? 1 : 0));
+    for (const i of order) {
+      const r = rs[i]; if (!r.line || r.line.length < 4) continue;
+      if (r.selected) {
+        this.line(ctx, r.line, 11, P.bg); this.line(ctx, r.line, 7, P.route);
+        if (r.levels) for (let k = 1; k < r.levels.length; k++) {
+          const lv = r.levels[k]; if (!lv) continue;
+          const [x0, y0] = this.toScreen(r.line[k * 2 - 2], r.line[k * 2 - 1]), [x1, y1] = this.toScreen(r.line[k * 2], r.line[k * 2 + 1]);
+          ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.lineWidth = 7; ctx.strokeStyle = P.speed[3 - lv]; ctx.stroke();
+        }
+      } else { this.line(ctx, r.line, 9, P.bg); this.line(ctx, r.line, 5.5, P.alt); }
+    }
+  }
+  drawBubbles(ctx, P) {
+    this.bubbles = [];
+    this.routes.forEach((r, i) => {
+      if (!r.tag || r.anchor == null) return;
+      const [x, y] = this.toScreen(r.anchor[0], r.anchor[1]);
+      ctx.font = '600 13px Onest, system-ui';
+      const w = ctx.measureText(r.tag).width + 16, h = 24, bx = Math.max(4, Math.min(this.w - w - 4, x - w / 2)), by = Math.max(4, Math.min(this.h - h - 4, y - h - 8));
+      ctx.beginPath(); ctx.roundRect ? ctx.roundRect(bx, by, w, h, 8) : ctx.rect(bx, by, w, h);
+      ctx.fillStyle = r.selected ? P.route : P.card; ctx.fill(); ctx.lineWidth = 1; ctx.strokeStyle = r.selected ? P.route : P.alt; ctx.stroke();
+      ctx.fillStyle = r.selected ? '#fff' : P.ink; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(r.tag, bx + w / 2, by + h / 2 + 0.5);
+      this.bubbles.push({ i, x: bx, y: by, w, h });
+    });
   }
   drawMarker(ctx, m, P) {
     const [x, y] = this.toScreen(m.lat, m.lon);

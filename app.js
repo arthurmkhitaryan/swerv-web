@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const F = T.fmt;
 const app = $('#app');
-const VERSION = '0.4-web';
+const VERSION = '0.5-web';
 
 /* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
 const mem = {};
@@ -126,10 +126,10 @@ const GPS = {
     }, 1000 / Math.max(1, Math.min(4, clock.k)));
   },
   stopDemo() { if (this.sim) clearInterval(this.sim); this.sim = null; },
-  planDrive(dLat, dLon) {
+  planDrive(dLat, dLon, planLine) {
     const c = window.CITY, from = this.last || { lat: DEMO_START[0], lon: DEMO_START[1] };
-    const r = c && T.cityRoute(c, from.lat, from.lon, dLat, dLon);
-    const line = r ? r.line : [from.lat, from.lon, dLat, dLon];
+    const r = planLine ? null : c && T.Router.route(c, from.lat, from.lon, dLat, dLon);
+    const line = planLine && planLine.length >= 4 ? planLine : r ? r.line : [from.lat, from.lon, dLat, dLon];
     const cum = cumLen(line), total = cum[cum.length - 1];
     this.drive = { line, cum, t0: clock.now(), prof: speedProfile(total) };
   }
@@ -157,7 +157,7 @@ const REC = {
     const id = store.get('active', 0); if (!id) return;
     const t = await DB.get('trips', id);
     if (!t || t.status !== 'active') { store.set('active', 0); return; }
-    if (t.demo && store.get('demo', false)) { clock.fast(8); GPS.planDrive(t.destLat, t.destLon); GPS.drive.t0 = t.startMs; }
+    if (t.demo && store.get('demo', false)) { clock.fast(8); GPS.planDrive(t.destLat, t.destLon, t.plan && t.plan.line); GPS.drive.t0 = t.startMs; }
     this.begin(t);
     const pts = await DB.byTrip('points', id);
     const lastT = pts.length ? pts[pts.length - 1].t : t.startMs;
@@ -172,7 +172,7 @@ const REC = {
     clearInterval(this.timer); this.timer = setInterval(() => this.tick(), 1000);
     wakeLock(true);
   },
-  async start(route, yandexMin) {
+  async start(route, yandexMin, plan) {
     const now = clock.now(), f = GPS.fresh();
     const hist = await routeHistory(route.id);
     const est = T.estimate(hist, now, f ? T.dist(f.lat, f.lon, route.lat, route.lon) : NaN);
@@ -181,11 +181,13 @@ const REC = {
       uid: (demo ? 'DEMO' : car) + '-' + now.toString(36).toUpperCase(), carId: demo ? 'DEMO' : car, routeId: route.id, routeName: route.name,
       startMs: now, endMs: null, startLat: f ? f.lat : null, startLon: f ? f.lon : null, endLat: null, endLon: null,
       destLat: route.lat, destLon: route.lon, etaS: est ? est.etaS : null, p90S: est ? est.p90S : null, method: est ? est.method : null, n: est ? est.n : 0,
-      yandexMin, status: 'active', endReason: null, distanceM: 0, pointCount: 0, valid: true, intervalS: store.get('interval', 1), timeSource: 'device', gapS: 0, demo
+      yandexMin, status: 'active', endReason: null, distanceM: 0, pointCount: 0, valid: true, intervalS: store.get('interval', 1), timeSource: 'device', gapS: 0, demo,
+      // Выбранный вариант дороги (для карты в пути); в экспорт не идёт, формат поездок прежний.
+      plan: plan ? { kind: plan.kind, label: plan.label, meters: Math.round(plan.meters), secs: Math.round(plan.secs), line: plan.line.map(x => Math.round(x * 1e5) / 1e5) } : null
     };
     await DB.put('trips', t);
     store.set('active', t.id);
-    if (demo) { clock.fast(8); GPS.planDrive(route.lat, route.lon); GPS.startDemo(); }
+    if (demo) { clock.fast(8); GPS.planDrive(route.lat, route.lon, t.plan && t.plan.line); GPS.startDemo(); }
     this.begin(t);
   },
   onFix: f => {
@@ -378,6 +380,84 @@ function screenConsent() {
   };
 }
 
+/* ---------- варианты дороги, как в навигаторе (router.js) ---------- */
+const PLAN = { list: null, sel: 0, routeId: null, key: null, busy: false };
+/** Скорости своих поездок в то же время суток (час пик или нет): медленные места на карте и в выборе пути. */
+async function speedGrid() {
+  const peak = T.isPeak(clock.now());
+  if (PLAN.grid && PLAN.gridPeak === peak && Date.now() - PLAN.gridAt < 600000) return PLAN.grid;
+  const trips = (await DB.all('trips')).filter(t => t.status === 'done' && t.valid !== false && T.isPeak(t.startMs) === peak);
+  const list = [];
+  for (const t of trips) list.push({ startMs: t.startMs, destLat: t.destLat, destLon: t.destLon, points: await DB.byTrip('points', t.id) });
+  PLAN.grid = T.Router.speedGrid(list, peak); PLAN.gridPeak = peak; PLAN.gridAt = Date.now();
+  return PLAN.grid;
+}
+async function routeVariants(a, b, c, d) {
+  if (window.CITY && T.cityCovers(a, b) && T.cityCovers(c, d)) {
+    const rt = T.Router.build(window.CITY), grid = await speedGrid();
+    if (rt.gridRef !== grid) { T.Router.applySpeeds(rt, grid); rt.gridRef = grid; }
+    const list = T.Router.variants(window.CITY, a, b, c, d);
+    if (list && list.length) { const v = T.Router.vias(window.CITY, list); list.forEach((x, i) => { x.via = v[i]; }); return list; }
+  }
+  // Вне Еревана встроенных улиц нет: онлайн-маршрутизатор OSRM с альтернативами.
+  try {
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 7000);
+    const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${b},${a};${d},${c}?overview=full&geometries=geojson&alternatives=3`, { signal: ctl.signal });
+    const js = await res.json(), rs = (js.routes || []).slice(0, 3);
+    const list = rs.map((rt, i) => ({ kind: i ? 'alt' : 'fast', label: i ? 'Другой путь' + (rs.length > 2 ? ' ' + i : '') : 'Быстрый',
+      meters: rt.distance, secs: rt.duration, line: rt.geometry.coordinates.flatMap(p => [p[1], p[0]]), levels: null, online: true }));
+    if (list.length) return list;
+  } catch (e) { }
+  return null;
+}
+async function buildPlans(from, tLat, tLon) {
+  const want = PLAN.list && PLAN.list[PLAN.sel] ? PLAN.list[PLAN.sel].kind : 'fast';
+  PLAN.busy = true;
+  let list = null;
+  try { list = await new Promise(res => setTimeout(() => routeVariants(from.lat, from.lon, tLat, tLon).then(res, () => res(null)), 30)); }
+  finally { PLAN.busy = false; }
+  PLAN.list = list; PLAN.from = from; PLAN.to = [tLat, tLon];
+  PLAN.sel = list ? Math.max(0, list.findIndex(v => v.kind === want)) : 0;
+  drawPlans(true);
+}
+function drawPlans(fit) {
+  const m = PLAN.map, box = PLAN.box, list = PLAN.list; if (!m || !box || !box.isConnected) return;
+  if (!list) {
+    m.routes = []; box.innerHTML = '';
+    if (PLAN.note) PLAN.note.textContent = 'Дорогу не построили: старт или финиш вне Еревана, а интернета нет.';
+    m.draw(); return;
+  }
+  const an = T.Router.anchors(list);
+  m.routes = list.map((v, i) => ({ line: v.line, levels: v.levels, selected: i === PLAN.sel, tag: F.minutes(v.secs), anchor: list.length > 1 ? an[i] : null }));
+  m.markers = [{ kind: 'start', lat: PLAN.from.lat, lon: PLAN.from.lon }, { kind: 'finish', lat: PLAN.to[0], lon: PLAN.to[1] }];
+  if (fit) m.fit(list.flatMap(v => v.line), 34); else m.draw();
+  const fast = Math.min(...list.map(v => v.secs));
+  box.innerHTML = list.map((v, i) => `<button class="row" role="radio" aria-checked="${i === PLAN.sel}" data-act="plan" data-i="${i}"><span class="radio"></span><span class="grow"><span class="t1">${esc(v.label)} · <span class="num">${F.minutes(v.secs)}</span></span><span class="t2 num">${F.km(v.meters)}${v.via ? ' · через ' + esc(v.via) : ''}${v.secs - fast >= 60 ? ' · +' + Math.round((v.secs - fast) / 60) + ' мин' : ''}</span></span></button>`).join('');
+  const sel = list[PLAN.sel], jams = sel.levels && sel.levels.some(x => x > 0);
+  if (PLAN.note) PLAN.note.textContent = (sel.online ? 'Посчитано онлайн-маршрутизатором OSRM, без пробок.'
+    : 'Время по карте: скорость улиц, повороты, светофоры' + (jams ? ' и медленные места по вашим поездкам в это время суток (цветом на линии).' : '. С вашими поездками добавятся медленные места.'))
+    + (list.length > 1 ? ' Нажмите на линию или строку, чтобы выбрать.' : '');
+}
+function pickPlan(i) {
+  if (!PLAN.list || !PLAN.list[i]) return;
+  PLAN.sel = i; drawPlans(false);
+}
+ACTIONS.plan = a => pickPlan(Number(a.dataset.i));
+/** Главный экран: варианты от текущей точки до выбранного финиша; пересчёт, если отъехали на 150 м. */
+async function updatePlans(force) {
+  if (SCREEN !== 'main' || !PLAN.map || PLAN.busy || !PLAN.box || !PLAN.box.isConnected) return;
+  const r = ROUTES.find(x => x.id === MAIN.sel);
+  const f = GPS.fresh() || (GPS.demo() ? { lat: DEMO_START[0], lon: DEMO_START[1] } : null);
+  if (!r) { PLAN.list = null; PLAN.box.innerHTML = ''; PLAN.note.textContent = 'Выберите маршрут, и здесь появятся варианты дороги.'; PLAN.map.routes = []; PLAN.map.draw(); return; }
+  if (!f) { PLAN.note.textContent = 'Варианты дороги появятся, когда будет GPS.'; PLAN.map.markers = [{ kind: 'finish', lat: r.lat, lon: r.lon }]; PLAN.map.setCenter(r.lat, r.lon, 15); return; }
+  if (!force && PLAN.routeId === r.id && PLAN.from && T.dist(PLAN.from.lat, PLAN.from.lon, f.lat, f.lon) < 150) return;
+  if (T.dist(f.lat, f.lon, r.lat, r.lon) < Math.max(80, r.radius)) { PLAN.list = null; PLAN.routeId = r.id; PLAN.from = f; PLAN.box.innerHTML = ''; PLAN.note.textContent = 'Вы уже у финиша этого маршрута.'; PLAN.map.routes = []; PLAN.map.markers = [{ kind: 'finish', lat: r.lat, lon: r.lon, radius: r.radius }]; PLAN.map.setCenter(r.lat, r.lon, 16); return; }
+  if (PLAN.routeId !== r.id) PLAN.list = null;
+  PLAN.routeId = r.id;
+  if (!PLAN.list) PLAN.note.textContent = 'Строим варианты дороги…';
+  await buildPlans({ lat: f.lat, lon: f.lon }, r.lat, r.lon);
+}
+
 /* ---------- экран: главный ---------- */
 async function screenMain() {
   await loadRoutes();
@@ -395,6 +475,11 @@ async function screenMain() {
       : '<p class="muted">Добавьте 5–8 тестовых маршрутов. Финиш можно найти по адресу, нажать на карте, взять из текущей точки, стоя на месте, или вставить координаты из Яндекс Карт.</p>'}
     <div class="btns"><button class="btn" data-act="addroute">Добавить</button><button class="btn" data-act="editroute" ${sel ? '' : 'disabled'}>Изменить</button><button class="btn" data-act="exchange">Обмен</button></div>
   </div>
+  <div class="sec"><div class="label">Как ехать</div>
+    <div class="map" id="pmap" style="height:270px"></div>
+    <div class="rows" id="plans" role="radiogroup" aria-label="Вариант дороги"></div>
+    <p class="small muted" id="plannote"></p>
+  </div>
   <div class="sec"><div class="label">2 · Прогнозы на старте</div>
     <div id="eta"></div>
     <div class="field"><label for="ya">Яндекс Навигатор показывает</label><div class="suffix"><input id="ya" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="например, 14"><span>мин</span></div></div>
@@ -407,6 +492,9 @@ async function screenMain() {
   const ya = $('#ya'); ya.value = store.get('ya', '') || '';
   ya.oninput = () => store.set('ya', ya.value.replace(/\D/g, ''));
   MAIN.sel = sel; updateMainEta();
+  PLAN.map = mountMap('#pmap', { label: 'Варианты дороги до финиша', onRoute: i => pickPlan(i) });
+  PLAN.box = $('#plans'); PLAN.note = $('#plannote'); PLAN.key = null;
+  updatePlans(true);
 }
 const MAIN = { sel: 0 };
 function plural(n, a, b, c) { const m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : m >= 2 && m <= 4 && (h < 10 || h >= 20) ? b : c; }
@@ -427,8 +515,8 @@ async function updateMainEta() {
     <p class="small muted num">Приедете около ${F.clock(arr)}, не позже ${F.clock(late)} · ${esc(est.method)}</p>`;
 }
 const distWords = m => m < 1000 ? Math.round(m / 10) * 10 + ' м' : F.km(m);
-GPS.subs.add(() => { if (SCREEN === 'main') updateMainEta(); if (SCREEN === 'route') ROUTE_ED.gps && ROUTE_ED.gps(); });
-ACTIONS.pick = a => { MAIN.sel = Number(a.dataset.id); store.set('route', MAIN.sel); document.querySelectorAll('[data-act=pick]').forEach(b => b.setAttribute('aria-checked', b === a)); updateMainEta(); };
+GPS.subs.add(() => { if (SCREEN === 'main') { updateMainEta(); updatePlans(false); } if (SCREEN === 'route') ROUTE_ED.gps && ROUTE_ED.gps(); });
+ACTIONS.pick = a => { MAIN.sel = Number(a.dataset.id); store.set('route', MAIN.sel); document.querySelectorAll('[data-act=pick]').forEach(b => b.setAttribute('aria-checked', b === a)); updateMainEta(); updatePlans(true); };
 ACTIONS.settings = () => go('settings');
 ACTIONS.history = () => go('history');
 ACTIONS.addroute = () => go('route-new');
@@ -437,7 +525,8 @@ ACTIONS.hideinstall = a => { store.set('hideInstall', true); a.closest('.note').
 ACTIONS.start = async () => {
   const r = ROUTES.find(x => x.id === MAIN.sel); if (!r) { toast('Сначала выберите маршрут'); return; }
   const yv = ($('#ya').value || '').replace(/\D/g, ''), ya = yv ? Number(yv) : null;
-  const doStart = async () => { store.set('ya', ''); await REC.start(r, ya); go('trip', true); };
+  const plan = PLAN.routeId === r.id && PLAN.list ? PLAN.list[PLAN.sel] : null;
+  const doStart = async () => { store.set('ya', ''); await REC.start(r, ya, plan); go('trip', true); };
   if (ya == null) confirmSheet('Без времени Яндекса?', 'Эта поездка не попадёт в сравнение с Яндексом. Обычно время из Навигатора вписывают перед выездом.', 'Начать без него', doStart);
   else if (ya < 1 || ya > 300) toast('Впишите минуты из Яндекса, от 1 до 300');
   else if (!GPS.fresh() && !GPS.demo()) confirmSheet('GPS ещё ищет спутники', 'Можно начать: старт запишется сейчас, а трек начнётся с первой точки.', 'Начать', doStart);
@@ -484,13 +573,14 @@ async function screenRoute(id) {
     <div class="btns"><button class="btn" data-act="here">Я на финише</button><button class="btn" data-act="road">Показать дорогу отсюда</button></div>
     <button class="gps" data-act="gps" id="rgps">${gpsLine()}</button>
     <p class="small muted" id="roadtxt"></p>
+    <div class="rows" id="roadplans" role="radiogroup" aria-label="Вариант дороги"></div>
   </div>
   <div class="field"><label for="rr">Радиус финиша, м</label><input id="rr" inputmode="numeric" value="${r ? r.radius : 60}"></div>
   <p class="small muted">Поездка закончится сама, когда машина 3 раза подряд окажется ближе этого расстояния к финишу.</p>
   <button class="go" data-act="saveroute"><span>Сохранить</span>${ICON.arrow}</button>
   ${r ? '<button class="btn danger" data-act="delroute">Удалить маршрут</button>' : ''}`;
   ROUTE_ED.id = id;
-  const map = mountMap('#rmap', { label: 'Карта для выбора финиша', onTap: (la, lo) => { $('#rc').value = la.toFixed(5) + ', ' + lo.toFixed(5); refresh(false); } });
+  const map = mountMap('#rmap', { label: 'Карта для выбора финиша', onRoute: i => pickPlan(i), onTap: (la, lo) => { $('#rc').value = la.toFixed(5) + ', ' + lo.toFixed(5); refresh(false); } });
   ROUTE_ED.map = map;
   const refresh = center => {
     const p = T.parseLatLon($('#rc').value);
@@ -534,24 +624,13 @@ ACTIONS.here = () => {
   $('#rc').value = f.lat.toFixed(5) + ', ' + f.lon.toFixed(5); ROUTE_ED.refresh(true);
 };
 ACTIONS.road = async () => {
-  const p = T.parseLatLon($('#rc').value), f = GPS.fresh(), out = $('#roadtxt');
+  const p = T.parseLatLon($('#rc').value), f = GPS.fresh() || (GPS.demo() ? { lat: DEMO_START[0], lon: DEMO_START[1] } : null), out = $('#roadtxt');
   if (!p) { toast('Сначала выберите финиш'); return; }
   if (!f) { toast('Нет GPS-сигнала, подождите на улице'); return; }
-  out.textContent = 'Строим маршрут…';
-  const r = await roadRoute(f.lat, f.lon, p[0], p[1]);
-  if (!r) { out.textContent = 'Маршрут не построен: точки вне Еревана и нет интернета'; return; }
-  const m = ROUTE_ED.map; m.plan = r.line; m.fit(r.line, 36);
-  out.textContent = 'По дороге ' + F.km(r.meters) + ', без пробок около ' + F.minutes(r.secs) + (r.offline ? ' (посчитано без интернета)' : '');
+  out.textContent = 'Строим варианты…';
+  Object.assign(PLAN, { map: ROUTE_ED.map, box: $('#roadplans'), note: out, routeId: null, key: null, list: null });
+  await buildPlans(f, p[0], p[1]);
 };
-async function roadRoute(a, b, c, d) {
-  try {
-    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 6000);
-    const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${b},${a};${d},${c}?overview=full&geometries=geojson`, { signal: ctl.signal });
-    const js = await res.json(), rt = js.routes && js.routes[0];
-    if (rt) return { meters: rt.distance, secs: rt.duration, line: rt.geometry.coordinates.flatMap(p => [p[1], p[0]]), offline: false };
-  } catch (e) { }
-  return window.CITY ? T.cityRoute(window.CITY, a, b, c, d) : null;
-}
 ACTIONS.saveroute = async () => {
   const name = $('#rn').value.trim(), p = T.parseLatLon($('#rc').value), rad = parseInt($('#rr').value);
   if (!name) { toast('Введите название'); return; }
@@ -573,6 +652,7 @@ function screenTrip() {
   <div class="map" id="tmap" style="height:300px"></div>
   <div class="legend"><span><i style="background:var(--free)"></i>свободно</span><span><i style="background:var(--dense)"></i>плотно</span><span><i style="background:var(--heavy)"></i>тяжело</span><span><i style="background:var(--jam)"></i>пробка</span></div>
   <p class="small muted" id="fin"></p>
+  ${t.plan ? `<p class="small muted num">Дорога: ${esc(t.plan.label)} · ${F.km(t.plan.meters)} · по карте около ${F.minutes(t.plan.secs)}</p>` : ''}
   <div class="note" id="bgnote">${ICON.warn}<span>Не блокируйте экран и не открывайте другие приложения: Safari на iPhone пишет GPS только пока приложение на экране. <span id="wl"></span></span></div>
   <div class="sec"><div class="label">Отметить в пути</div>
   <div class="grid2"><button class="btn" data-act="ev" data-t="accident">Авария</button><button class="btn" data-act="ev" data-t="closure">Перекрытие</button><button class="btn" data-act="ev" data-t="stop">Заправка или остановка</button><button class="btn" data-act="ev" data-t="other">Другое</button></div>
@@ -582,6 +662,7 @@ function screenTrip() {
   const m = mountMap('#tmap', { label: 'Карта поездки' }); m.follow = true;
   TRIPV.map = m; TRIPV.pts = null; TRIPV.lastBuild = 0;
   DB.byTrip('points', t.id).then(p => { TRIPV.pts = p.concat(REC.buf); updateTrip(true); });
+  if (t.plan && t.plan.line) m.routes = [{ line: t.plan.line, selected: true }];
   const dline = [t.destLat, t.destLon]; if (t.startLat != null) dline.push(t.startLat, t.startLon);
   m.fit(dline, 50);
   updateTrip(true);
@@ -664,11 +745,13 @@ async function screenSummary(id) {
   m.markers.push({ kind: 'finish', lat: t.destLat, lon: t.destLon });
   tr.jams.forEach((j, i) => m.markers.push({ kind: 'jam', lat: j.lat, lon: j.lon, text: String(i + 1) }));
   m.fit(tr.line.length >= 4 ? tr.line.concat([t.destLat, t.destLon]) : [t.destLat, t.destLon], 36);
-  if (t.startLat != null) roadRoute(t.startLat, t.startLon, t.destLat, t.destLon).then(r => {
+  const showPlan = r => {
     if (!r || SCREEN !== 'summary') return;
     m.plan = r.line; m.draw();
-    const rd = $('#road'); if (rd) rd.textContent = 'По дороге без пробок: ' + F.km(r.meters) + ', около ' + F.minutes(r.secs) + '. Проехали ' + F.km(t.distanceM || 0) + ' за ' + F.minutes(fact) + '. Тонкая линия: дорога без пробок.';
-  });
+    const rd = $('#road'); if (rd) rd.textContent = (t.plan ? 'Выбранная дорога «' + t.plan.label + '»: ' : 'Быстрая дорога по карте: ') + F.km(r.meters) + ', около ' + F.minutes(r.secs) + '. Проехали ' + F.km(t.distanceM || 0) + ' за ' + F.minutes(fact) + '. Тонкая линия: эта дорога.';
+  };
+  if (t.plan && t.plan.line) showPlan(t.plan);
+  else if (t.startLat != null) routeVariants(t.startLat, t.startLon, t.destLat, t.destLon).then(l => showPlan(l && l[0]), () => { });
 }
 ACTIONS.done = () => go('main');
 
@@ -817,7 +900,7 @@ async function makeSample() {
   const rnd = () => { rng = (rng * 16807) % 2147483647; return rng / 2147483647; };
   for (const s of SR) {
     const rid = await DB.put('routes', { name: s.name, lat: s.to[0], lon: s.to[1], radius: 60, demo: true });
-    const road = T.cityRoute(window.CITY, s.from[0], s.from[1], s.to[0], s.to[1]); if (!road) continue;
+    const road = T.Router.route(window.CITY, s.from[0], s.from[1], s.to[0], s.to[1]); if (!road) continue;
     const line = road.line, cum = cumLen(line), total = cum[cum.length - 1];
     const hist = [];
     for (let k = 0; k < 6; k++) {
@@ -878,5 +961,5 @@ mq.addEventListener && mq.addEventListener('change', applyTheme);
   setInterval(() => { if (SCREEN === 'main') { const g = $('#gps'); if (g) g.innerHTML = gpsLine(); } }, 5000);
   document.fonts && document.fonts.ready.then(() => CityMapView.redrawAll());
 })();
-window.TT = { DB, REC, GPS, store, makeSample, go, clock };
+window.TT = { DB, REC, GPS, store, makeSample, go, clock, PLAN };
 }
