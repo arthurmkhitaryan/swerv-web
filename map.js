@@ -153,10 +153,10 @@ class CityMapView {
       ctx.strokeStyle = P.casing; ctx.lineWidth = WIDTH[k] * f + 1.6; ctx.stroke(paths[k]);
     }
     for (let k = 6; k >= 0; k--) { if (!any[k]) continue; ctx.strokeStyle = P.fill[k]; ctx.lineWidth = WIDTH[k] * f; ctx.stroke(paths[k]); }
-    if (z >= 14) this.drawLabels(ctx, c, P, s, ox, oy, vx0, vy0, vx1, vy1, mc);
+    if (z >= 13) this.drawLabels(ctx, c, P, s, ox, oy, vx0, vy0, vx1, vy1, z < 14 ? Math.min(mc, 1) : mc);
   }
   drawLabels(ctx, c, P, s, ox, oy, vx0, vy0, vx1, vy1, mc) {
-    const size = this.zoom >= 16.5 ? 12.5 : 11;
+    const size = this.zoom >= 16.5 ? 12.5 : this.zoom >= 14 ? 11.5 : 10.5;
     ctx.font = '500 ' + size + 'px Onest, "Noto Sans Armenian", system-ui, sans-serif';
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.lineWidth = 3.2; ctx.strokeStyle = P.halo; ctx.fillStyle = P.label;
