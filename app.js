@@ -393,6 +393,8 @@ async function speedGrid() {
   return PLAN.grid;
 }
 async function routeVariants(a, b, c, d) {
+  // Улицы Еревана грузятся отдельно: дождёмся их, иначе первый расчёт уйдёт в OSRM.
+  if (!window.CITY && !window.CITY_ERR && T.cityCovers(a, b) && T.cityCovers(c, d)) { try { await waitCity(); } catch (e) { } }
   if (window.CITY && T.cityCovers(a, b) && T.cityCovers(c, d)) {
     const rt = T.Router.build(window.CITY), grid = await speedGrid();
     if (rt.gridRef !== grid) { T.Router.applySpeeds(rt, grid); rt.gridRef = grid; }
