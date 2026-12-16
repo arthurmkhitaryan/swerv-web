@@ -1,0 +1,882 @@
+/* Тест пробок · веб-версия для iPhone (Safari, экран «Домой»). Экраны и запись поездки. */
+{
+'use strict';
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const F = T.fmt;
+const app = $('#app');
+const VERSION = '0.4-web';
+
+/* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
+const mem = {};
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('tt.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return k in mem ? mem[k] : d; } },
+  set(k, v) { mem[k] = v; try { localStorage.setItem('tt.' + k, JSON.stringify(v)); } catch (e) { } }
+};
+function carId() {
+  let c = store.get('car');
+  if (!c) { c = 'CAR-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('').toUpperCase(); store.set('car', c); }
+  return c;
+}
+
+/* ---------- база: IndexedDB, если её нет — в памяти ---------- */
+const STORES = ['routes', 'trips', 'points', 'events', 'eta'];
+const DB = {
+  idb: null, mem: null,
+  async open() {
+    try {
+      this.idb = await new Promise((res, rej) => {
+        const r = indexedDB.open('traffic-test', 1);
+        r.onupgradeneeded = () => {
+          const d = r.result;
+          for (const s of STORES) {
+            const os = d.createObjectStore(s, { keyPath: 'id', autoIncrement: true });
+            if (['points', 'events', 'eta'].includes(s)) os.createIndex('trip', 'tripId');
+          }
+        };
+        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+        setTimeout(() => rej(new Error('timeout')), 4000);
+      });
+    } catch (e) { this.idb = null; this.mem = Object.fromEntries(STORES.map(s => [s, new Map()])); this.seq = 1; }
+  },
+  req(store, mode, fn) {
+    return new Promise((res, rej) => {
+      const tx = this.idb.transaction(store, mode), os = tx.objectStore(store), r = fn(os);
+      tx.oncomplete = () => res(r && 'result' in r ? r.result : undefined); tx.onerror = () => rej(tx.error);
+    });
+  },
+  async all(s) { if (!this.idb) return [...this.mem[s].values()].map(x => ({ ...x })); return this.req(s, 'readonly', os => os.getAll()); },
+  async byTrip(s, id) { if (!this.idb) return [...this.mem[s].values()].filter(x => x.tripId === id).map(x => ({ ...x })); return this.req(s, 'readonly', os => os.index('trip').getAll(id)); },
+  async get(s, id) { if (!this.idb) { const v = this.mem[s].get(id); return v && { ...v }; } return this.req(s, 'readonly', os => os.get(id)); },
+  async put(s, obj) {
+    if (!this.idb) { if (obj.id == null) obj.id = this.seq++; this.mem[s].set(obj.id, { ...obj }); return obj.id; }
+    if (obj.id == null) delete obj.id;
+    const id = await this.req(s, 'readwrite', os => os.put(obj)); obj.id = id; return id;
+  },
+  async putMany(s, list) {
+    if (!this.idb) { for (const o of list) await this.put(s, o); return; }
+    await new Promise((res, rej) => { const tx = this.idb.transaction(s, 'readwrite'), os = tx.objectStore(s); for (const o of list) { if (o.id == null) delete o.id; os.put(o); } tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  },
+  async del(s, id) { if (!this.idb) { this.mem[s].delete(id); return; } return this.req(s, 'readwrite', os => os.delete(id)); },
+  async delTrip(id) { for (const s of ['points', 'events', 'eta']) for (const x of await this.byTrip(s, id)) await this.del(s, x.id); await this.del('trips', id); }
+};
+
+/* ---------- город ---------- */
+G_loadCity();
+function G_loadCity() {
+  const done = b => { window.CITY = T.parseCity(b); CityMapView.redrawAll(); };
+  const fallback = () => {
+    const s = document.createElement('script'); s.src = 'yerevan-data.js';
+    s.onload = () => { try { const bin = atob(window.CITY_B64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); window.CITY_B64 = null; done(u.buffer); } catch (e) { window.CITY_ERR = true; } };
+    s.onerror = () => { window.CITY_ERR = true; };
+    document.head.appendChild(s);
+  };
+  fetch('yerevan.bin').then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+    .then(b => { if (b.byteLength < 1000) throw new Error('short'); done(b); })
+    .catch(fallback);
+}
+
+/* ---------- часы: обычные, а в демо-поездке ускоренные ---------- */
+const clock = { k: 1, a: 0, b: 0, now() { return this.k === 1 ? Date.now() : Math.round(this.b + (Date.now() - this.a) * this.k); }, fast(k) { this.b = this.now(); this.a = Date.now(); this.k = k; }, normal() { this.k = 1; } };
+
+/* ---------- GPS: настоящий или демо ---------- */
+const GPS = {
+  last: null, status: 'wait', err: '', watch: null, subs: new Set(), sim: null,
+  demo() { return store.get('demo', false); },
+  start() {
+    if (this.demo()) { this.startDemo(); return; }
+    if (this.watch != null) return;
+    if (!('geolocation' in navigator)) { this.status = 'no'; this.err = 'В этом браузере нет геолокации'; this.emit(); return; }
+    try {
+      this.watch = navigator.geolocation.watchPosition(p => this.fix({
+        t: p.timestamp || Date.now(), lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy,
+        speed: p.coords.speed, heading: p.coords.heading, alt: p.coords.altitude
+      }), e => {
+        this.status = 'no';
+        this.err = e.code === 1 ? 'Нет доступа к геолокации' : e.code === 3 ? 'GPS: ищем спутники… (на улице быстрее)' : 'GPS недоступен';
+        if (e.code === 3) this.status = 'wait';
+        this.emit();
+      }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+    } catch (e) { this.status = 'no'; this.err = 'GPS недоступен в этом окне'; this.emit(); }
+  },
+  stop() { if (this.watch != null) { navigator.geolocation.clearWatch(this.watch); this.watch = null; } this.stopDemo(); },
+  restart() { this.stop(); this.last = null; this.status = 'wait'; this.start(); this.emit(); },
+  fix(f) { this.last = f; this.status = 'ok'; this.err = ''; this.emit(f); },
+  emit(f) { for (const s of this.subs) s(f); },
+  fresh() { return this.last && clock.now() - this.last.t < 30000 ? this.last : null },
+  /* Демо: стоим на площади Республики, а в поездке едем по улицам к финишу, с пробкой посередине. */
+  startDemo() {
+    this.stopDemo();
+    const home = DEMO_START;
+    this.sim = setInterval(() => {
+      const t = clock.now(), d = this.drive;
+      if (d) {
+        const el = (t - d.t0) / 1000;
+        let s = 0, pos = d.prof.length - 1;
+        for (let i = 0; i < d.prof.length; i++) if (d.prof[i].t > el) { pos = i; break; }
+        const a = d.prof[Math.max(0, pos - 1)], b = d.prof[pos];
+        const q = b.t > a.t ? Math.min(1, (el - a.t) / (b.t - a.t)) : 1;
+        s = a.s + (b.s - a.s) * q;
+        const [lat, lon] = alongLine(d.line, d.cum, s);
+        const speed = (b.s - a.s) / Math.max(1, b.t - a.t);
+        this.fix({ t, lat: lat + (Math.random() - .5) * 2e-5, lon: lon + (Math.random() - .5) * 2e-5, acc: 5 + Math.random() * 4, speed, heading: null, alt: 990 });
+      } else {
+        this.fix({ t, lat: home[0] + (Math.random() - .5) * 1e-5, lon: home[1] + (Math.random() - .5) * 1e-5, acc: 6, speed: 0, heading: null, alt: 990 });
+      }
+    }, 1000 / Math.max(1, Math.min(4, clock.k)));
+  },
+  stopDemo() { if (this.sim) clearInterval(this.sim); this.sim = null; },
+  planDrive(dLat, dLon) {
+    const c = window.CITY, from = this.last || { lat: DEMO_START[0], lon: DEMO_START[1] };
+    const r = c && T.cityRoute(c, from.lat, from.lon, dLat, dLon);
+    const line = r ? r.line : [from.lat, from.lon, dLat, dLon];
+    const cum = cumLen(line), total = cum[cum.length - 1];
+    this.drive = { line, cum, t0: clock.now(), prof: speedProfile(total) };
+  }
+};
+const DEMO_START = [40.17765, 44.51255];
+function cumLen(line) { const c = [0]; for (let i = 2; i < line.length; i += 2) c.push(c[c.length - 1] + T.dist(line[i - 2], line[i - 1], line[i], line[i + 1])); return c; }
+function alongLine(line, cum, s) {
+  if (s <= 0) return [line[0], line[1]];
+  for (let i = 1; i < cum.length; i++) if (cum[i] >= s) { const q = (s - cum[i - 1]) / Math.max(1e-6, cum[i] - cum[i - 1]); return [line[i * 2 - 2] + (line[i * 2] - line[i * 2 - 2]) * q, line[i * 2 - 1] + (line[i * 2 + 1] - line[i * 2 - 1]) * q]; }
+  return [line[line.length - 2], line[line.length - 1]];
+}
+/** Профиль демо-поездки: разгон, плотный поток, пробка на трети пути, свободный конец, стоянка на финише. */
+function speedProfile(total, jam = true) {
+  const parts = [[0.12, 22], [0.18, 30], [0.08, 14], [jam ? 0.14 : 0.1, jam ? 3.6 : 18], [0.1, 16], [0.38, 34]];
+  const prof = [{ t: 0, s: 0 }]; let s = 0, t = 0;
+  for (const [share, kmh] of parts) { const ds = total * share; t += ds / (kmh / 3.6); s += ds; prof.push({ t, s }); }
+  prof.push({ t: t + 120, s: total });
+  return prof;
+}
+
+/* ---------- запись поездки ---------- */
+const REC = {
+  trip: null, live: null, timer: null, buf: [],
+  async resume() {
+    const id = store.get('active', 0); if (!id) return;
+    const t = await DB.get('trips', id);
+    if (!t || t.status !== 'active') { store.set('active', 0); return; }
+    if (t.demo && store.get('demo', false)) { clock.fast(8); GPS.planDrive(t.destLat, t.destLon); GPS.drive.t0 = t.startMs; }
+    this.begin(t);
+    const pts = await DB.byTrip('points', id);
+    const lastT = pts.length ? pts[pts.length - 1].t : t.startMs;
+    const gap = (clock.now() - lastT) / 1000;
+    if (gap > 15) await this.addGap(lastT, gap);
+  },
+  begin(t) {
+    this.trip = t;
+    const route = ROUTES.find(r => r.id === t.routeId);
+    this.live = { radius: route ? route.radius : 60, prevLat: NaN, prevLon: NaN, lastFix: null, distToDest: NaN, initialDist: t.startLat != null ? T.dist(t.startLat, t.startLon, t.destLat, t.destLon) : NaN, remainingS: t.etaS, arriveStreak: 0, arrive: null, lastEta: 0, lastSaved: 0 };
+    GPS.subs.add(this.onFix);
+    clearInterval(this.timer); this.timer = setInterval(() => this.tick(), 1000);
+    wakeLock(true);
+  },
+  async start(route, yandexMin) {
+    const now = clock.now(), f = GPS.fresh();
+    const hist = await routeHistory(route.id);
+    const est = T.estimate(hist, now, f ? T.dist(f.lat, f.lon, route.lat, route.lon) : NaN);
+    const car = carId(), demo = GPS.demo();
+    const t = {
+      uid: (demo ? 'DEMO' : car) + '-' + now.toString(36).toUpperCase(), carId: demo ? 'DEMO' : car, routeId: route.id, routeName: route.name,
+      startMs: now, endMs: null, startLat: f ? f.lat : null, startLon: f ? f.lon : null, endLat: null, endLon: null,
+      destLat: route.lat, destLon: route.lon, etaS: est ? est.etaS : null, p90S: est ? est.p90S : null, method: est ? est.method : null, n: est ? est.n : 0,
+      yandexMin, status: 'active', endReason: null, distanceM: 0, pointCount: 0, valid: true, intervalS: store.get('interval', 1), timeSource: 'device', gapS: 0, demo
+    };
+    await DB.put('trips', t);
+    store.set('active', t.id);
+    if (demo) { clock.fast(8); GPS.planDrive(route.lat, route.lon); GPS.startDemo(); }
+    this.begin(t);
+  },
+  onFix: f => {
+    const R = REC, t = R.trip, l = R.live; if (!t || !f) return;
+    if (f.t < t.startMs - 5000) return;
+    const iv = (t.intervalS || 1) * 1000;
+    if (l.lastFix && f.t - l.lastFix.t < iv - 250) return;
+    R.buf.push({ tripId: t.id, t: f.t, tDev: Date.now(), lat: f.lat, lon: f.lon, acc: f.acc ?? null, speed: f.speed ?? null, heading: f.heading ?? null, alt: f.alt ?? null });
+    t.pointCount++;
+    if (t.startLat == null) { t.startLat = f.lat; t.startLon = f.lon; }
+    if (f.acc == null || f.acc <= 30) {
+      if (isNaN(l.prevLat)) { l.prevLat = f.lat; l.prevLon = f.lon; }
+      else { const d = T.dist(l.prevLat, l.prevLon, f.lat, f.lon); if (d >= 3 || (f.speed > 1)) { t.distanceM += d; l.prevLat = f.lat; l.prevLon = f.lon; } }
+    }
+    l.lastFix = f;
+    const dd = T.dist(f.lat, f.lon, t.destLat, t.destLon);
+    l.distToDest = dd; if (isNaN(l.initialDist)) l.initialDist = dd;
+    // Автостоп: три точки подряд внутри радиуса финиша, не раньше чем через минуту и после реального движения.
+    const el = (f.t - t.startMs) / 1000, ok = f.acc == null || f.acc <= 50, moved = t.distanceM >= 300 || l.initialDist > l.radius * 3;
+    if (ok && dd <= l.radius && el >= 60 && moved) { if (!l.arriveStreak) l.arrive = f; l.arriveStreak++; } else l.arriveStreak = 0;
+    if (R.buf.length >= 5) R.flush();
+    if (l.arriveStreak >= 3) R.finish('arrived');
+    else if (SCREEN === 'trip') updateTrip();
+  },
+  async flush() { const b = this.buf; this.buf = []; if (b.length) await DB.putMany('points', b); if (this.trip) await DB.put('trips', this.trip); },
+  tick() {
+    const t = this.trip, l = this.live; if (!t) return;
+    const el = (clock.now() - t.startMs) / 1000;
+    if (el - l.lastEta >= 60) {
+      l.lastEta = el;
+      l.remainingS = T.remaining(t.etaS, el, l.initialDist, l.distToDest);
+      DB.put('eta', { tripId: t.id, t: clock.now(), elapsedS: Math.round(el), remainingS: l.remainingS, distM: isNaN(l.distToDest) ? null : Math.round(l.distToDest) });
+    }
+    if (SCREEN === 'trip') updateTrip();
+  },
+  async event(type) {
+    const t = this.trip; if (!t) return false;
+    const f = this.live.lastFix;
+    await DB.put('events', { tripId: t.id, t: clock.now(), type, lat: f ? f.lat : null, lon: f ? f.lon : null });
+    return true;
+  },
+  async addGap(fromT, sec) {
+    const t = this.trip; if (!t) return;
+    t.gapS = (t.gapS || 0) + sec;
+    await DB.put('events', { tripId: t.id, t: fromT, type: 'gps_gap', lat: null, lon: null, durS: Math.round(sec) });
+    await DB.put('trips', t);
+  },
+  async finish(reason) {
+    const t = this.trip, l = this.live; if (!t) return;
+    this.trip = null; clearInterval(this.timer); GPS.subs.delete(this.onFix);
+    const end = reason === 'arrived' && l.arrive ? l.arrive : l.lastFix;
+    t.endMs = reason === 'arrived' && l.arrive ? l.arrive.t : clock.now();
+    t.endLat = end ? end.lat : null; t.endLon = end ? end.lon : null;
+    t.status = 'done'; t.endReason = reason; t.valid = reason !== 'cancelled';
+    this.trip = t; await this.flush(); this.trip = null;
+    store.set('active', 0);
+    wakeLock(false);
+    if (t.demo) { clock.normal(); GPS.drive = null; GPS.startDemo(); }
+    go('summary-' + t.id, true);
+    toast(reason === 'arrived' ? 'Вы на финише, поездка записана' : reason === 'cancelled' ? 'Поездка отменена' : 'Поездка закончена');
+    try { navigator.vibrate && navigator.vibrate(200); } catch (e) { }
+  }
+};
+document.addEventListener('visibilitychange', () => {
+  if (!REC.trip) return;
+  if (document.hidden) { REC.hiddenAt = clock.now(); REC.flush(); }
+  else if (REC.hiddenAt) {
+    const sec = (clock.now() - REC.hiddenAt) / 1000; const from = REC.hiddenAt; REC.hiddenAt = 0;
+    if (sec > 15) REC.addGap(from, sec).then(() => toast('Запись стояла ' + F.minSec(sec) + ': экран был выключен'));
+    wakeLock(true);
+  }
+});
+let lock = null;
+async function wakeLock(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !document.hidden) { lock = await navigator.wakeLock.request('screen'); WAKE = true; }
+    else if (!on && lock) { await lock.release(); lock = null; WAKE = false; }
+  } catch (e) { WAKE = false; }
+}
+let WAKE = false;
+
+/* ---------- данные для экранов ---------- */
+let ROUTES = [];
+async function loadRoutes() { ROUTES = (await DB.all('routes')).sort((a, b) => a.id - b.id); }
+async function routeHistory(routeId) {
+  const trips = (await DB.all('trips')).filter(t => t.routeId === routeId && t.status === 'done' && t.valid !== false && t.endMs);
+  const ev = await DB.all('events'), stop = new Set(ev.filter(e => e.type === 'stop').map(e => e.tripId));
+  return trips.filter(t => !stop.has(t.id)).map(t => ({ startMs: t.startMs, durationS: T.durationS(t) }));
+}
+
+/* ---------- интерфейс: общие части ---------- */
+const ICON = {
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>',
+  chev: '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.01"/></svg>',
+  arrow: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
+  share: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v13M7 8l5-5 5 5M5 14v6h14v-6"/></svg>'
+};
+function header(title, sub, opts = {}) {
+  const left = opts.back ? `<button class="icon" data-act="back" aria-label="Назад">${ICON.back}</button>` : '';
+  const right = opts.right || '';
+  return `<div class="top"><div class="back">${left}<div class="t"><h1>${esc(title)}</h1>${sub ? `<div class="small muted num">${sub}</div>` : ''}</div></div>${right}</div>`;
+}
+function toast(msg) {
+  document.querySelectorAll('.toast').forEach(t => t.remove());
+  const t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = msg;
+  document.body.appendChild(t); setTimeout(() => t.remove(), 3200);
+}
+function sheet(html, bind) {
+  const bg = document.createElement('div'); bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${html}</div>`;
+  const close = () => bg.remove();
+  bg.addEventListener('click', e => { if (e.target === bg) close(); });
+  document.body.appendChild(bg);
+  bind && bind(bg.firstChild, close);
+  const f = bg.querySelector('button, input, textarea'); f && f.focus({ preventScroll: true });
+  return close;
+}
+function confirmSheet(title, text, yes, fn, danger) {
+  sheet(`<h2>${esc(title)}</h2><p class="muted">${esc(text)}</p><div class="btns"><button class="btn" data-x="no">Нет</button><button class="btn ${danger ? 'danger' : 'ink'}" data-x="yes">${esc(yes)}</button></div>`,
+    (s, close) => { s.querySelector('[data-x=no]').onclick = close; s.querySelector('[data-x=yes]').onclick = () => { close(); fn(); }; });
+}
+function gpsLine() {
+  const f = GPS.fresh();
+  if (GPS.status === 'no') return `<span class="dot no"></span><span>${esc(GPS.err)}. <u>Как включить</u></span>`;
+  if (!f) return '<span class="dot wait"></span><span>GPS: ищем спутники… (на улице быстрее)</span>';
+  return `<span class="dot ok"></span><span>GPS: есть сигнал ±${Math.round(f.acc || 0)} м${GPS.demo() ? ' · демо' : ''}</span>`;
+}
+function gpsHelp() {
+  sheet(`<h2>Как включить геолокацию на iPhone</h2>
+    <p>1. «Настройки» → «Конфиденциальность и безопасность» → «Службы геолокации»: включены.</p>
+    <p>2. Там же «Сайты Safari» → «При использовании приложения», и «Точная геопозиция» включена.</p>
+    <p>3. Вернитесь сюда и нажмите «Попробовать снова». Safari спросит разрешение: «Разрешить».</p>
+    <p class="muted small">Если вы открыли приложение внутри окна Claude, GPS там не работает: откройте ссылку в Safari или включите демо в настройках.</p>
+    <div class="btns"><button class="btn" data-x="c">Закрыть</button><button class="btn ink" data-x="r">Попробовать снова</button></div>`,
+    (s, close) => { s.querySelector('[data-x=c]').onclick = close; s.querySelector('[data-x=r]').onclick = () => { close(); GPS.restart(); }; });
+}
+function isStandalone() { return window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches; }
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+/* ---------- навигация ---------- */
+let SCREEN = '', maps = [];
+function go(name, replace) { if (replace) history.replaceState(null, '', '#' + name); else location.hash = name; render(); }
+window.addEventListener('hashchange', () => render());
+function clearMaps() { for (const m of maps) m.destroy(); maps = []; }
+function mountMap(sel, opts) { const m = new CityMapView($(sel), opts); maps.push(m); return m; }
+
+async function render() {
+  let h = location.hash.slice(1) || 'main';
+  if (!store.get('consent', false)) h = 'consent';
+  else if (REC.trip && !h.startsWith('summary')) h = 'trip';
+  else if (!REC.trip && h === 'trip') h = 'main';
+  clearMaps();
+  SCREEN = h.split('-')[0];
+  window.scrollTo(0, 0);
+  const id = Number(h.split('-')[1]);
+  if (SCREEN === 'consent') return screenConsent();
+  if (SCREEN === 'route') return screenRoute(h === 'route-new' ? null : id);
+  if (SCREEN === 'trip') return screenTrip();
+  if (SCREEN === 'summary') return screenSummary(id);
+  if (SCREEN === 'history') return screenHistory();
+  if (SCREEN === 'settings') return screenSettings();
+  SCREEN = 'main'; return screenMain();
+}
+app.addEventListener('click', e => {
+  const a = e.target.closest('[data-act]'); if (!a) return;
+  const act = a.dataset.act;
+  if (act === 'back') { history.length > 1 ? history.back() : go('main'); }
+  else if (act === 'gps') { if (GPS.status === 'no') gpsHelp(); else if (!GPS.fresh()) toast('Ищем спутники. Выйдите на улицу или подождите'); }
+  else if (ACTIONS[act]) ACTIONS[act](a, e);
+});
+const ACTIONS = {};
+
+/* ---------- экран: согласие ---------- */
+function screenConsent() {
+  app.innerHTML = `${header('Тест пробок · Ереван', 'Перед первой поездкой')}
+  <div class="sec"><div class="label">Что записывает приложение</div>
+  <p>Во время поездки, которую вы начали сами, приложение записывает GPS-трек: координаты, скорость, курс, точность и время. Ещё оно сохраняет время в пути по Яндексу, которое вы вводите, и ваши отметки в пути (авария, перекрытие, остановка).</p>
+  <p>Вне поездок ничего не записывается. Данные хранятся только на этом телефоне, пока вы сами не выгрузите их кнопкой «Экспорт».</p></div>
+  <div class="card sec"><div class="label">Номер машины в данных</div><div class="num" style="font-family:var(--display);font-size:22px;font-weight:600">${esc(carId())}</div><p class="small muted">Стоит вместо вашего имени.</p></div>
+  <label class="check"><input type="checkbox" id="agree"> Я согласен(на) на запись моих тестовых поездок</label>
+  <button class="go" id="cgo" disabled><span>Продолжить</span>${ICON.arrow}</button>`;
+  $('#agree').onchange = e => { $('#cgo').disabled = !e.target.checked; };
+  $('#cgo').onclick = async () => {
+    store.set('consent', true); GPS.start();
+    let framed = false; try { framed = window.top !== window; } catch (e) { framed = true; }
+    if (framed && !(await DB.all('routes')).length) await waitCity().then(makeSample).catch(() => { });
+    go('main', true);
+  };
+}
+
+/* ---------- экран: главный ---------- */
+async function screenMain() {
+  await loadRoutes();
+  let sel = store.get('route', 0);
+  if (!ROUTES.some(r => r.id === sel)) sel = ROUTES.length ? ROUTES[0].id : 0;
+  const trips = (await DB.all('trips')).filter(t => t.status === 'done');
+  const counts = {}; for (const t of trips) counts[t.routeId] = (counts[t.routeId] || 0) + 1;
+  const sc = T.score(trips.filter(t => t.valid !== false).map(t => ({ factS: T.durationS(t), ourS: t.etaS, ourP90S: t.p90S, yandexS: t.yandexMin != null ? t.yandexMin * 60 : null })));
+  const installHint = isIOS && !isStandalone() && !store.get('hideInstall', false);
+  app.innerHTML = `${header('Тест пробок', esc(GPS.demo() ? 'ДЕМО · GPS-имитация' : carId()) + ' · GPS раз в ' + store.get('interval', 1) + ' с', { right: `<button class="icon" data-act="settings" aria-label="Настройки">${ICON.gear}</button>` })}
+  <button class="gps" data-act="gps" id="gps">${gpsLine()}</button>
+  ${installHint ? `<div class="note">${ICON.share}<div><b>Поставьте на экран «Домой».</b> В Safari нажмите «Поделиться», затем «На экран „Домой“». Так приложение открывается на весь экран и работает без интернета. <button class="link" data-act="hideinstall" style="padding:0;min-height:0">Скрыть</button></div></div>` : ''}
+  <div class="sec"><div class="label">1 · Маршрут</div>
+    ${ROUTES.length ? `<div class="rows" role="radiogroup" aria-label="Маршрут">${ROUTES.map(r => `<button class="row" role="radio" aria-checked="${r.id === sel}" data-act="pick" data-id="${r.id}"><span class="radio"></span><span class="grow"><span class="t1">${esc(r.name)}</span><span class="t2 num" data-dist="${r.id}">${counts[r.id] ? counts[r.id] + ' ' + plural(counts[r.id], 'поездка', 'поездки', 'поездок') : 'поездок пока нет'}</span></span></button>`).join('')}</div>`
+      : '<p class="muted">Добавьте 5–8 тестовых маршрутов. Финиш можно найти по адресу, нажать на карте, взять из текущей точки, стоя на месте, или вставить координаты из Яндекс Карт.</p>'}
+    <div class="btns"><button class="btn" data-act="addroute">Добавить</button><button class="btn" data-act="editroute" ${sel ? '' : 'disabled'}>Изменить</button><button class="btn" data-act="exchange">Обмен</button></div>
+  </div>
+  <div class="sec"><div class="label">2 · Прогнозы на старте</div>
+    <div id="eta"></div>
+    <div class="field"><label for="ya">Яндекс Навигатор показывает</label><div class="suffix"><input id="ya" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="например, 14"><span>мин</span></div></div>
+    <p class="small muted">Откройте Яндекс Навигатор с тем же финишем и впишите его время прямо перед выездом.</p>
+  </div>
+  <div class="sec"><button class="go" data-act="start" ${sel ? '' : 'disabled'}><span>Начать поездку</span>${ICON.arrow}</button>
+  <p class="small muted">Нажмите в момент выезда. Поездка закончится сама в радиусе финиша. Экран должен оставаться включённым, а приложение открытым: так Safari продолжает писать GPS.</p></div>
+  <div class="rows"><button class="row" data-act="history"><span class="grow"><span class="t1">История и экспорт</span><span class="t2 num">${sc ? 'Средняя ошибка: наш ' + F.dec1(sc.maeOur) + ' мин · Яндекс ' + F.dec1(sc.maeYa) + ' мин · ' + sc.n + ' ' + plural(sc.n, 'поездка', 'поездки', 'поездок') : trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' записано'}</span></span>${ICON.chev}</button></div>
+  <p class="foot">Данные хранятся только на этом телефоне · версия ${VERSION}</p>`;
+  const ya = $('#ya'); ya.value = store.get('ya', '') || '';
+  ya.oninput = () => store.set('ya', ya.value.replace(/\D/g, ''));
+  MAIN.sel = sel; updateMainEta();
+}
+const MAIN = { sel: 0 };
+function plural(n, a, b, c) { const m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : m >= 2 && m <= 4 && (h < 10 || h >= 20) ? b : c; }
+async function updateMainEta() {
+  if (SCREEN !== 'main') return;
+  const el = $('#eta'); if (!el) return;
+  const r = ROUTES.find(x => x.id === MAIN.sel);
+  const g = $('#gps'); if (g) g.innerHTML = gpsLine();
+  const f = GPS.fresh();
+  for (const x of ROUTES) { const d = document.querySelector(`[data-dist="${x.id}"]`); if (d && f) { const base = d.dataset.base || d.textContent; d.dataset.base = base; d.textContent = 'финиш ' + distWords(T.dist(f.lat, f.lon, x.lat, x.lon)) + ' по прямой · ' + base; } }
+  if (!r) { el.innerHTML = '<p class="muted">Наш прогноз появится, когда выберете маршрут.</p>'; return; }
+  const est = T.estimate(await routeHistory(r.id), clock.now(), f ? T.dist(f.lat, f.lon, r.lat, r.lon) : NaN);
+  if (!est) { el.innerHTML = '<div class="label">Наш прогноз</div><p class="muted">Нужен GPS или хотя бы 3 поездки по маршруту.</p>'; return; }
+  const arr = clock.now() + est.etaS * 1000, late = clock.now() + est.p90S * 1000;
+  const lo = Math.max(0, est.etaS - (est.p90S - est.etaS)), span = Math.max(1, est.p90S * 1.15);
+  el.innerHTML = `<div class="eta"><div><div class="label">Наш прогноз</div><div class="v num">${Math.round(est.etaS / 60)}<small> мин</small></div></div><div class="r"><span class="small muted">не дольше</span><b class="num">${Math.round(est.p90S / 60)} мин</b></div></div>
+    <div class="band" aria-hidden="true"><i style="left:${lo / span * 100}%;width:${(est.p90S - lo) / span * 100}%"></i><b style="left:calc(${est.etaS / span * 100}% - 2px)"></b></div>
+    <p class="small muted num">Приедете около ${F.clock(arr)}, не позже ${F.clock(late)} · ${esc(est.method)}</p>`;
+}
+const distWords = m => m < 1000 ? Math.round(m / 10) * 10 + ' м' : F.km(m);
+GPS.subs.add(() => { if (SCREEN === 'main') updateMainEta(); if (SCREEN === 'route') ROUTE_ED.gps && ROUTE_ED.gps(); });
+ACTIONS.pick = a => { MAIN.sel = Number(a.dataset.id); store.set('route', MAIN.sel); document.querySelectorAll('[data-act=pick]').forEach(b => b.setAttribute('aria-checked', b === a)); updateMainEta(); };
+ACTIONS.settings = () => go('settings');
+ACTIONS.history = () => go('history');
+ACTIONS.addroute = () => go('route-new');
+ACTIONS.editroute = () => MAIN.sel && go('route-' + MAIN.sel);
+ACTIONS.hideinstall = a => { store.set('hideInstall', true); a.closest('.note').remove(); };
+ACTIONS.start = async () => {
+  const r = ROUTES.find(x => x.id === MAIN.sel); if (!r) { toast('Сначала выберите маршрут'); return; }
+  const yv = ($('#ya').value || '').replace(/\D/g, ''), ya = yv ? Number(yv) : null;
+  const doStart = async () => { store.set('ya', ''); await REC.start(r, ya); go('trip', true); };
+  if (ya == null) confirmSheet('Без времени Яндекса?', 'Эта поездка не попадёт в сравнение с Яндексом. Обычно время из Навигатора вписывают перед выездом.', 'Начать без него', doStart);
+  else if (ya < 1 || ya > 300) toast('Впишите минуты из Яндекса, от 1 до 300');
+  else if (!GPS.fresh() && !GPS.demo()) confirmSheet('GPS ещё ищет спутники', 'Можно начать: старт запишется сейчас, а трек начнётся с первой точки.', 'Начать', doStart);
+  else doStart();
+};
+ACTIONS.exchange = () => {
+  sheet(`<h2>Обмен маршрутами</h2><p class="muted">Чтобы на всех машинах были одинаковые маршруты. Формат тот же, что в Android-версии: «название;широта;долгота;радиус».</p>
+  <button class="btn ink" data-x="copy">Скопировать мои маршруты</button>
+  <div class="field"><label for="imp">Или вставьте сюда текст с маршрутами</label><textarea id="imp" placeholder="Площадь Республики → Каскад;40.1912;44.5154;60"></textarea></div>
+  <button class="btn" data-x="add">Добавить из текста</button>`, (s, close) => {
+    s.querySelector('[data-x=copy]').onclick = async () => {
+      if (!ROUTES.length) { toast('Маршрутов пока нет'); return; }
+      const text = ROUTES.map(r => r.name.replace(/;/g, ',') + ';' + r.lat + ';' + r.lon + ';' + r.radius).join('\n');
+      try { await navigator.clipboard.writeText(text); toast('Скопировано: ' + ROUTES.length + '. Отправьте текст на другие телефоны.'); }
+      catch (e) { s.querySelector('#imp').value = text; toast('Не удалось скопировать: выделите текст в поле и скопируйте'); }
+    };
+    s.querySelector('[data-x=add]').onclick = async () => {
+      const have = new Set(ROUTES.map(r => r.name.toLowerCase())); let added = 0;
+      for (const line of s.querySelector('#imp').value.split(/\r?\n/)) {
+        const p = line.split(';'); if (p.length < 3) continue;
+        const name = p[0].trim(), lat = parseFloat(p[1]), lon = parseFloat(p[2]), rad = parseInt(p[3]) || 60;
+        if (!name || !isFinite(lat) || !isFinite(lon) || have.has(name.toLowerCase())) continue;
+        await DB.put('routes', { name, lat, lon, radius: rad }); have.add(name.toLowerCase()); added++;
+      }
+      close(); toast(added ? 'Добавлено маршрутов: ' + added : 'Нет новых маршрутов в формате «название;широта;долгота;радиус»'); render();
+    };
+  });
+};
+
+/* ---------- экран: маршрут ---------- */
+const ROUTE_ED = {};
+async function screenRoute(id) {
+  await loadRoutes();
+  const r = id ? ROUTES.find(x => x.id === id) : null;
+  if (id && !r) return go('main', true);
+  app.innerHTML = `${header(r ? 'Маршрут' : 'Новый маршрут', '', { back: true })}
+  <div class="field"><label for="rn">Название</label><input id="rn" placeholder="Например: Площадь Республики → Каскад" value="${esc(r ? r.name : '')}"></div>
+  <div class="sec"><div class="label">Финиш</div>
+    <div class="inrow"><input id="q" placeholder="Улица или место: Абовяна 12" enterkeyhint="search"><button class="btn ink" data-act="search" style="flex:none">Найти</button></div>
+    <div class="results" id="res"></div>
+    <div class="map" id="rmap" style="height:320px"></div>
+    <p class="small muted">Найдите адрес или нажмите на карте в точке финиша.</p>
+    <div class="field"><label for="rc">Широта, долгота</label><input id="rc" placeholder="40.17720, 44.51260" inputmode="decimal" value="${r ? r.lat.toFixed(5) + ', ' + r.lon.toFixed(5) : ''}"></div>
+    <div class="btns"><button class="btn" data-act="here">Я на финише</button><button class="btn" data-act="road">Показать дорогу отсюда</button></div>
+    <button class="gps" data-act="gps" id="rgps">${gpsLine()}</button>
+    <p class="small muted" id="roadtxt"></p>
+  </div>
+  <div class="field"><label for="rr">Радиус финиша, м</label><input id="rr" inputmode="numeric" value="${r ? r.radius : 60}"></div>
+  <p class="small muted">Поездка закончится сама, когда машина 3 раза подряд окажется ближе этого расстояния к финишу.</p>
+  <button class="go" data-act="saveroute"><span>Сохранить</span>${ICON.arrow}</button>
+  ${r ? '<button class="btn danger" data-act="delroute">Удалить маршрут</button>' : ''}`;
+  ROUTE_ED.id = id;
+  const map = mountMap('#rmap', { label: 'Карта для выбора финиша', onTap: (la, lo) => { $('#rc').value = la.toFixed(5) + ', ' + lo.toFixed(5); refresh(false); } });
+  ROUTE_ED.map = map;
+  const refresh = center => {
+    const p = T.parseLatLon($('#rc').value);
+    map.markers = [];
+    const f = GPS.fresh(); if (f) map.markers.push({ kind: 'me', lat: f.lat, lon: f.lon });
+    if (p) { map.markers.push({ kind: 'finish', lat: p[0], lon: p[1], radius: parseInt($('#rr').value) || 60 }); if (center) map.setCenter(p[0], p[1], 16); }
+    map.draw();
+  };
+  ROUTE_ED.refresh = refresh;
+  ROUTE_ED.gps = () => { const g = $('#rgps'); if (g) g.innerHTML = gpsLine(); refresh(false); };
+  $('#rc').oninput = () => refresh(false); $('#rr').oninput = () => refresh(false);
+  $('#q').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); ACTIONS.search(); } };
+  if (r) refresh(true); else { const f = GPS.fresh(); if (f && T.cityCovers(f.lat, f.lon)) map.setCenter(f.lat, f.lon, 15.5); refresh(false); }
+}
+ACTIONS.search = async () => {
+  const q = $('#q').value.trim(); if (!q) { toast('Введите адрес'); return; }
+  const box = $('#res'); box.innerHTML = '<p class="small muted">Ищем…</p>';
+  let list = [], online = false;
+  try {
+    const query = /ереван|yerevan|երևան/i.test(q) ? q : q + ', Ереван';
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 7000);
+    const res = await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&accept-language=ru&countrycodes=am&viewbox=44.38,40.26,44.66,40.06&bounded=0&q=' + encodeURIComponent(query), { signal: ctl.signal });
+    const js = await res.json();
+    list = js.map(x => ({ name: x.name || x.display_name.split(',')[0], sub: x.display_name.split(',').slice(1, 4).join(',').trim(), lat: +x.lat, lon: +x.lon }));
+    online = true;
+  } catch (e) { }
+  if (!list.length && window.CITY) list = T.searchStreets(window.CITY, q);
+  if (!list.length) { box.innerHTML = `<p class="small" style="color:var(--bad)">${online ? 'Ничего не нашли, попробуйте иначе' : 'Без интернета ищутся только названия улиц. Попробуйте «Абовяна» или нажмите на карте.'}</p>`; return; }
+  box.innerHTML = list.map((p, i) => `<button class="row" data-act="place" data-i="${i}"><span class="grow"><span class="t1">${esc(p.name)}</span><span class="t2">${esc(p.sub)}</span></span>${ICON.chev}</button>`).join('');
+  ROUTE_ED.places = list;
+};
+ACTIONS.place = a => {
+  const p = ROUTE_ED.places[Number(a.dataset.i)];
+  $('#rc').value = p.lat.toFixed(5) + ', ' + p.lon.toFixed(5);
+  if (!$('#rn').value.trim()) $('#rn').value = p.name;
+  $('#res').innerHTML = ''; ROUTE_ED.refresh(true);
+};
+ACTIONS.here = () => {
+  const f = GPS.fresh(); if (!f) { toast('Нет GPS-сигнала, подождите на улице'); return; }
+  if (f.acc > 30) toast('Точность пока ±' + Math.round(f.acc) + ' м, можно подождать');
+  $('#rc').value = f.lat.toFixed(5) + ', ' + f.lon.toFixed(5); ROUTE_ED.refresh(true);
+};
+ACTIONS.road = async () => {
+  const p = T.parseLatLon($('#rc').value), f = GPS.fresh(), out = $('#roadtxt');
+  if (!p) { toast('Сначала выберите финиш'); return; }
+  if (!f) { toast('Нет GPS-сигнала, подождите на улице'); return; }
+  out.textContent = 'Строим маршрут…';
+  const r = await roadRoute(f.lat, f.lon, p[0], p[1]);
+  if (!r) { out.textContent = 'Маршрут не построен: точки вне Еревана и нет интернета'; return; }
+  const m = ROUTE_ED.map; m.plan = r.line; m.fit(r.line, 36);
+  out.textContent = 'По дороге ' + F.km(r.meters) + ', без пробок около ' + F.minutes(r.secs) + (r.offline ? ' (посчитано без интернета)' : '');
+};
+async function roadRoute(a, b, c, d) {
+  try {
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 6000);
+    const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${b},${a};${d},${c}?overview=full&geometries=geojson`, { signal: ctl.signal });
+    const js = await res.json(), rt = js.routes && js.routes[0];
+    if (rt) return { meters: rt.distance, secs: rt.duration, line: rt.geometry.coordinates.flatMap(p => [p[1], p[0]]), offline: false };
+  } catch (e) { }
+  return window.CITY ? T.cityRoute(window.CITY, a, b, c, d) : null;
+}
+ACTIONS.saveroute = async () => {
+  const name = $('#rn').value.trim(), p = T.parseLatLon($('#rc').value), rad = parseInt($('#rr').value);
+  if (!name) { toast('Введите название'); return; }
+  if (!p) { toast('Не понял координаты финиша'); return; }
+  if (!(rad >= 20 && rad <= 500)) { toast('Радиус от 20 до 500 м'); return; }
+  const r = { name, lat: p[0], lon: p[1], radius: rad }; if (ROUTE_ED.id) r.id = ROUTE_ED.id;
+  const old = ROUTES.find(x => x.id === ROUTE_ED.id); if (old && old.demo) r.demo = true;
+  const id = await DB.put('routes', r); store.set('route', id);
+  toast('Сохранено'); go('main', true);
+};
+ACTIONS.delroute = () => confirmSheet('Удалить маршрут?', 'Уже записанные поездки останутся в истории.', 'Удалить', async () => { await DB.del('routes', ROUTE_ED.id); go('main', true); }, true);
+
+/* ---------- экран: поездка ---------- */
+function screenTrip() {
+  const t = REC.trip;
+  app.innerHTML = `${header(t.routeName, 'Идёт поездка · старт ' + F.clock(t.startMs) + (t.demo ? ' · демо ×8' : ''))}
+  <div class="timer num" id="tm" aria-live="off">00:00</div>
+  <div class="stats" id="st"></div>
+  <div class="map" id="tmap" style="height:300px"></div>
+  <div class="legend"><span><i style="background:var(--free)"></i>свободно</span><span><i style="background:var(--dense)"></i>плотно</span><span><i style="background:var(--heavy)"></i>тяжело</span><span><i style="background:var(--jam)"></i>пробка</span></div>
+  <p class="small muted" id="fin"></p>
+  <div class="note" id="bgnote">${ICON.warn}<span>Не блокируйте экран и не открывайте другие приложения: Safari на iPhone пишет GPS только пока приложение на экране. <span id="wl"></span></span></div>
+  <div class="sec"><div class="label">Отметить в пути</div>
+  <div class="grid2"><button class="btn" data-act="ev" data-t="accident">Авария</button><button class="btn" data-act="ev" data-t="closure">Перекрытие</button><button class="btn" data-act="ev" data-t="stop">Заправка или остановка</button><button class="btn" data-act="ev" data-t="other">Другое</button></div>
+  <p class="small muted">Поездки с отметкой «остановка» не идут в наш профиль времени, чтобы не портить прогноз.</p></div>
+  <button class="btn ink" data-act="finish" style="height:56px">Закончить поездку</button>
+  <button class="link" data-act="cancel">Отменить, не учитывать</button>`;
+  const m = mountMap('#tmap', { label: 'Карта поездки' }); m.follow = true;
+  TRIPV.map = m; TRIPV.pts = null; TRIPV.lastBuild = 0;
+  DB.byTrip('points', t.id).then(p => { TRIPV.pts = p.concat(REC.buf); updateTrip(true); });
+  const dline = [t.destLat, t.destLon]; if (t.startLat != null) dline.push(t.startLat, t.startLon);
+  m.fit(dline, 50);
+  updateTrip(true);
+}
+const TRIPV = {};
+function updateTrip(force) {
+  const t = REC.trip, l = REC.live; if (!t || SCREEN !== 'trip') return;
+  const el = (clock.now() - t.startMs) / 1000;
+  const tm = $('#tm'); if (tm) tm.textContent = F.timer(el);
+  const f = l.lastFix, rem = l.remainingS;
+  const st = $('#st');
+  if (st) st.innerHTML = `<div><span class="label">Проехали</span><b class="num">${F.km(t.distanceM)}</b><span class="small muted num">${f && f.speed != null && f.speed >= 0 ? Math.round(f.speed * 3.6) + ' км/ч' : '—'}</span></div>
+    <div><span class="label">Наш</span><b class="num">${t.etaS != null ? F.minutes(t.etaS) : '—'}</b><span class="small muted num">${t.etaS != null ? 'к ' + F.clock(t.startMs + t.etaS * 1000) + (rem != null ? ' · ещё ~' + Math.round(rem / 60) : '') : 'не было'}</span></div>
+    <div><span class="label">Яндекс</span><b class="num">${t.yandexMin != null ? t.yandexMin + ' мин' : '—'}</b><span class="small muted num">${t.yandexMin != null ? 'к ' + F.clock(t.startMs + t.yandexMin * 60000) : 'не введён'}</span></div>`;
+  const fin = $('#fin');
+  if (fin) fin.textContent = (isNaN(l.distToDest) ? 'До финиша: ждём GPS' : 'До финиша по прямой: ' + distWords(l.distToDest) + ' · автостоп в радиусе ' + l.radius + ' м') + ' · точек: ' + t.pointCount + (f ? ' · GPS ±' + Math.round(f.acc || 0) + ' м' : '');
+  const wl = $('#wl'); if (wl) wl.textContent = WAKE ? 'Экран сам не погаснет, пока идёт поездка.' : '';
+  const m = TRIPV.map; if (!m) return;
+  if (TRIPV.pts) {
+    const seen = TRIPV.pts.length ? TRIPV.pts[TRIPV.pts.length - 1].t : 0;
+    for (const p of REC.buf) if (p.t > seen) TRIPV.pts.push(p);
+    if (f && (!TRIPV.pts.length || f.t > TRIPV.pts[TRIPV.pts.length - 1].t)) TRIPV.pts.push(f);
+    if (force || Date.now() - TRIPV.lastBuild > 2000) { TRIPV.lastBuild = Date.now(); m.track = T.buildTrack(TRIPV.pts, t.destLat, t.destLon, l.radius); }
+  }
+  m.markers = [{ kind: 'finish', lat: t.destLat, lon: t.destLon, radius: l.radius }];
+  if (t.startLat != null) m.markers.unshift({ kind: 'start', lat: t.startLat, lon: t.startLon });
+  if (f) { m.markers.push({ kind: 'me', lat: f.lat, lon: f.lon }); if (m.follow) { m.lat = f.lat; m.lon = f.lon; if (m.zoom < 15) m.zoom = 15.5; } }
+  m.draw();
+}
+ACTIONS.ev = async a => { if (await REC.event(a.dataset.t)) toast('Отмечено: ' + T.eventLabel(a.dataset.t)); };
+ACTIONS.finish = () => confirmSheet('Закончить поездку?', 'Время остановится сейчас. Обычно поездка заканчивается сама на финише.', 'Закончить', () => REC.finish('manual'));
+ACTIONS.cancel = () => confirmSheet('Отменить поездку?', 'Трек сохранится, но поездка не попадёт в сравнение.', 'Отменить поездку', () => REC.finish('cancelled'), true);
+
+/* ---------- экран: итог поездки ---------- */
+async function screenSummary(id) {
+  const t = await DB.get('trips', id);
+  if (!t) { app.innerHTML = header('Итог поездки', '', { back: true }) + '<p>Поездка не найдена</p>'; return; }
+  const fact = T.durationS(t);
+  if (fact == null) { app.innerHTML = header(t.routeName, '', { back: true }) + '<p>Поездка ещё идёт</p>'; return; }
+  const our = t.etaS, ya = t.yandexMin != null ? t.yandexMin * 60 : null;
+  const pts = await DB.byTrip('points', id), events = (await DB.byTrip('events', id)).sort((a, b) => a.t - b.t);
+  const route = (await DB.all('routes')).find(r => r.id === t.routeId);
+  const tr = T.buildTrack(pts, t.destLat, t.destLon, route ? route.radius : 60);
+  const mx = Math.max(fact, our || 0, ya || 0) * 1.08;
+  const bar = (name, v, color, sub) => `<div class="it"><span class="nm">${name}</span><span class="bar"><i style="width:${v != null ? v / mx * 100 : 0}%;background:${color}"></i></span>${sub ? `<span class="sub num">${sub}</span>` : ''}</div>`;
+  let verdict = '';
+  if (our != null && ya != null) {
+    const eo = Math.abs(our - fact), ey = Math.abs(ya - fact);
+    verdict = Math.abs(eo - ey) < 30 ? '<p class="verdict">Ничья: разница меньше 30 секунд</p>'
+      : eo < ey ? `<p class="verdict good">Ближе наш прогноз, на ${F.minSec(ey - eo)}</p>` : `<p class="verdict bad">Ближе Яндекс, на ${F.minSec(eo - ey)}</p>`;
+  }
+  const how = { arrived: 'Закончилась сама на финише', manual: 'Закончена вручную', cancelled: 'Отменена' }[t.endReason] || '';
+  const jamS = T.jamSeconds(tr.jams);
+  app.innerHTML = `${header('Итог поездки', '', { back: true })}
+  <div class="sec"><h2>${esc(t.routeName)}${t.demo ? '<span class="badge">демо</span>' : ''}</h2><p class="small muted num">${F.dateTime(t.startMs)} · ${F.km(t.distanceM || 0)} · ${esc(t.carId)}</p></div>
+  <div class="fact"><div class="label">Факт</div><div class="v num">${F.minSec(fact)}</div></div>
+  <div class="cmp">
+    ${bar('Факт', fact, 'var(--ink)', '')}
+    ${bar('Наш', our, 'var(--accent)', our == null ? 'прогноза не было' : F.minutes(our) + ', ' + F.errorWords(our, fact))}
+    ${bar('Яндекс', ya, 'var(--muted)', ya == null ? 'не введён' : t.yandexMin + ' мин, ' + F.errorWords(ya, fact))}
+  </div>
+  ${verdict}
+  ${t.p90S != null ? `<p class="small muted">Наш интервал «не дольше ${F.minutes(t.p90S)}»: ${fact <= t.p90S ? 'уложились' : 'не уложились'}</p>` : ''}
+  ${t.method ? `<p class="small muted">Основа нашего прогноза: ${esc(t.method)}</p>` : ''}
+  <div class="sec"><div class="label">Маршрут и пробки</div>
+  <div class="map" id="smap" style="height:340px"></div>
+  <div class="legend"><span><i style="background:var(--free)"></i>свободно</span><span><i style="background:var(--dense)"></i>плотно</span><span><i style="background:var(--heavy)"></i>тяжело</span><span><i style="background:var(--jam)"></i>пробка</span></div>
+  ${tr.jams.length ? `<p class="verdict bad">Пробок: ${tr.jams.length}, в них ${F.minSec(jamS)}</p><div class="kv">${tr.jams.map((j, i) => `<div><span>${i + 1}. ${F.clock(j.t)}</span><span>${F.minSec(j.durS)}, проехали ${Math.round(j.m)} м</span></div>`).join('')}</div>`
+      : '<p class="verdict good">Пробок не было: нигде не стояли дольше минуты</p>'}
+  <p class="small muted" id="road"></p>
+  <p class="small muted">${how} · GPS-точек: ${t.pointCount || 0}${t.gapS > 15 ? ' · запись стояла ' + F.minutes(t.gapS) + ' (экран был выключен)' : ''}</p></div>
+  ${events.length ? `<div class="sec"><div class="label">Отметки в пути</div><div class="kv">${events.map(e => `<div><span class="num">${F.clock(e.t)}</span><span>${esc(T.eventLabel(e.type))}${e.durS ? ', ' + F.minSec(e.durS) : ''}</span></div>`).join('')}</div></div>` : ''}
+  <label class="check"><input type="checkbox" id="inv" ${t.valid === false ? 'checked' : ''} ${t.endReason === 'cancelled' ? 'disabled' : ''}> Не учитывать эту поездку в сравнении</label>
+  <button class="go" data-act="done"><span>Готово</span>${ICON.arrow}</button>`;
+  $('#inv').onchange = async e => { t.valid = !e.target.checked; await DB.put('trips', t); toast(t.valid ? 'Поездка учитывается' : 'Поездка не учитывается'); };
+  const m = mountMap('#smap', { label: 'Трек поездки, раскрашенный по скорости' });
+  m.track = tr;
+  m.markers = [];
+  if (tr.line.length >= 2) m.markers.push({ kind: 'start', lat: tr.line[0], lon: tr.line[1] });
+  m.markers.push({ kind: 'finish', lat: t.destLat, lon: t.destLon });
+  tr.jams.forEach((j, i) => m.markers.push({ kind: 'jam', lat: j.lat, lon: j.lon, text: String(i + 1) }));
+  m.fit(tr.line.length >= 4 ? tr.line.concat([t.destLat, t.destLon]) : [t.destLat, t.destLon], 36);
+  if (t.startLat != null) roadRoute(t.startLat, t.startLon, t.destLat, t.destLon).then(r => {
+    if (!r || SCREEN !== 'summary') return;
+    m.plan = r.line; m.draw();
+    const rd = $('#road'); if (rd) rd.textContent = 'По дороге без пробок: ' + F.km(r.meters) + ', около ' + F.minutes(r.secs) + '. Проехали ' + F.km(t.distanceM || 0) + ' за ' + F.minutes(fact) + '. Тонкая линия: дорога без пробок.';
+  });
+}
+ACTIONS.done = () => go('main');
+
+/* ---------- экран: история и экспорт ---------- */
+const HIST = { filter: 0 };
+async function screenHistory() {
+  const trips = (await DB.all('trips')).sort((a, b) => b.startMs - a.startMs);
+  const done = trips.filter(t => t.status === 'done' && t.valid !== false);
+  const rows = done.map(t => ({ startMs: t.startMs, factS: T.durationS(t), ourS: t.etaS, ourP90S: t.p90S, yandexS: t.yandexMin != null ? t.yandexMin * 60 : null }));
+  const all = T.score(rows), peak = T.score(rows.filter(r => T.isPeak(r.startMs))), off = T.score(rows.filter(r => !T.isPeak(r.startMs)));
+  const n = all ? all.n : 0;
+  app.innerHTML = `${header('История и экспорт', esc(carId()), { back: true })}
+  <div class="sec"><div class="label">Счёт: мы против Яндекса</div>
+  ${all ? `<div class="score"><div><div class="small muted">Наша ошибка</div><div class="v num ${all.maeOur <= all.maeYa ? 'win' : ''}">${F.dec1(all.maeOur)} мин</div><div class="small muted num">в среднем, ${F.pct(all.mapeOur)}</div></div>
+    <div><div class="small muted">Ошибка Яндекса</div><div class="v num ${all.maeYa < all.maeOur ? 'win' : ''}">${F.dec1(all.maeYa)} мин</div><div class="small muted num">в среднем, ${F.pct(all.mapeYa)}</div></div></div>
+    <div class="kv">
+      <div><span>Опоздания больше 2 мин</span><span>наш ${F.pct(all.lateOur)} · Яндекс ${F.pct(all.lateYa)}</span></div>
+      ${all.p90 != null ? `<div><span>Наш интервал p90 покрыл факт</span><span>${F.pct(all.p90)}, цель около 90%</span></div>` : ''}
+      <div><span>Час пик</span><span>${peak ? 'наш ' + F.dec1(peak.maeOur) + ' · Яндекс ' + F.dec1(peak.maeYa) + ' мин (' + peak.n + ')' : 'поездок нет'}</span></div>
+      <div><span>Вне пика</span><span>${off ? 'наш ' + F.dec1(off.maeOur) + ' · Яндекс ' + F.dec1(off.maeYa) + ' мин (' + off.n + ')' : 'поездок нет'}</span></div>
+    </div>` : `<p class="muted">Нужны завершённые поездки, где есть и наш прогноз, и время Яндекса. Записано поездок: ${trips.length}.</p>`}
+  <div class="prog" aria-hidden="true"><i style="width:${Math.min(100, n / 3)}%"></i></div>
+  <p class="small muted">Правило победы из документа: наша ошибка ниже на 10% и больше, в пик и вне пика, на 300 поездках. Сейчас ${n} из 300.</p></div>
+  <div class="sec"><div class="label">Карта пробок по нашим поездкам</div>
+  <div class="seg" role="group" aria-label="Какие поездки"><button data-act="jf" data-f="0" aria-pressed="${HIST.filter === 0}">Всё время</button><button data-act="jf" data-f="1" aria-pressed="${HIST.filter === 1}">Час пик</button><button data-act="jf" data-f="2" aria-pressed="${HIST.filter === 2}">Вне пика</button></div>
+  <div class="map" id="hmap" style="height:340px"></div>
+  <p class="small muted" id="jt"></p></div>
+  <div class="sec"><div class="label">Экспорт для обучения модели</div>
+  <p class="small muted">ZIP: поездки (CSV и JSON), все GPS-точки, отметки, наш ETA по минутам и GPX-треки. Формат как у Android-версии, можно сливать вместе.</p>
+  <div class="btns"><button class="btn ink" data-act="share">${ICON.share} Отправить ZIP</button><button class="btn" data-act="save">Сохранить файл</button></div></div>
+  <div class="sec"><div class="label">Поездки</div>
+  ${trips.length ? `<div class="rows">${trips.map(t => {
+    const d = T.durationS(t), bits = [];
+    if (t.status !== 'done') bits.push('идёт'); else {
+      if (d != null) bits.push('факт ' + F.minutes(d));
+      if (t.etaS != null) bits.push('наш ' + F.minutes(t.etaS));
+      if (t.yandexMin != null) bits.push('Яндекс ' + t.yandexMin + ' мин');
+      if (t.valid === false) bits.push('не учитывается');
+    }
+    return `<button class="row" data-act="open" data-id="${t.id}"><span class="grow"><span class="t1">${esc(t.routeName)}${t.demo ? '<span class="badge">демо</span>' : ''}</span><span class="t2 num">${F.dateTime(t.startMs)} · ${bits.join(' · ')}</span></span>${ICON.chev}</button>`;
+  }).join('')}</div>` : '<p class="muted">Поездок пока нет</p>'}</div>`;
+  HIST.map = mountMap('#hmap', { label: 'Карта пробок по нашим поездкам' });
+  HIST.trips = trips.filter(t => t.status === 'done');
+  renderJams();
+}
+async function renderJams() {
+  const m = HIST.map; if (!m) return;
+  const list = HIST.trips.filter(t => HIST.filter === 0 || (HIST.filter === 1) === T.isPeak(t.startMs));
+  const routes = await DB.all('routes');
+  m.tracks = []; m.markers = []; let jams = 0, jamS = 0; const all = [];
+  for (const t of list) {
+    const r = routes.find(x => x.id === t.routeId);
+    const tr = T.buildTrack(await DB.byTrip('points', t.id), t.destLat, t.destLon, r ? r.radius : 60);
+    if (tr.line.length >= 4) { m.tracks.push(tr); all.push(...tr.line); }
+    for (const j of tr.jams) { m.markers.push({ kind: 'jam', lat: j.lat, lon: j.lon, text: '!' }); jams++; jamS += j.durS; }
+  }
+  if (all.length) m.fit(all, 30); else m.draw();
+  const which = ['за всё время', 'в час пик', 'вне пика'][HIST.filter];
+  const jt = $('#jt');
+  if (jt) jt.textContent = !m.tracks.length ? 'Поездок ' + which + ' пока нет' : 'Поездок ' + which + ': ' + m.tracks.length + '. Пробок: ' + jams + (jams ? ', простояли ' + F.minutes(jamS) : '') + '. Красным показаны участки, где машины ехали медленнее 10 км/ч.';
+}
+ACTIONS.jf = a => { HIST.filter = Number(a.dataset.f); document.querySelectorAll('[data-act=jf]').forEach(b => b.setAttribute('aria-pressed', b === a)); renderJams(); };
+ACTIONS.open = a => go('summary-' + a.dataset.id);
+async function buildZip() {
+  const trips = (await DB.all('trips')).sort((a, b) => a.startMs - b.startMs), routes = await DB.all('routes');
+  let tc = T.TRIPS_HEADER, pc = T.POINTS_HEADER, ec = T.EVENTS_HEADER, ac = T.ETA_HEADER, json = [];
+  const files = [];
+  for (const t of trips) {
+    const ev = (await DB.byTrip('events', t.id)).sort((a, b) => a.t - b.t), pts = (await DB.byTrip('points', t.id)).sort((a, b) => a.t - b.t), eta = await DB.byTrip('eta', t.id);
+    tc += T.tripRow(t, ev); json.push(T.tripJson(t, ev));
+    for (const p of pts) pc += T.csvLine(t.uid, T.iso(p.t), p.t, p.tDev, p.lat, p.lon, p.acc, p.speed, p.heading, p.alt);
+    for (const e of ev) ec += T.csvLine(t.uid, T.iso(e.t), e.t, e.type, e.lat, e.lon);
+    for (const e of eta) ac += T.csvLine(t.uid, T.iso(e.t), e.t, e.elapsedS, e.remainingS, e.distM);
+    if (pts.length) files.push({ name: 'gpx/' + t.uid + '.gpx', data: T.gpx(t.routeName, pts) });
+  }
+  const rc = T.ROUTES_HEADER + routes.map(r => T.csvLine(r.id, r.name, r.lat, r.lon, r.radius)).join('');
+  const now = Date.now();
+  const zip = T.zip([{ name: 'README.txt', data: T.readme(carId(), now) }, { name: 'trips.csv', data: tc }, { name: 'trips.json', data: JSON.stringify(json, null, 1) },
+    { name: 'points.csv', data: pc }, { name: 'events.csv', data: ec }, { name: 'eta_updates.csv', data: ac }, { name: 'routes.csv', data: rc }, ...files], now);
+  const d = new Date(now), stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '-' + String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0');
+  return { blob: new Blob([zip], { type: 'application/zip' }), name: 'traffic-' + carId() + '-' + stamp + '.zip', n: trips.length };
+}
+ACTIONS.share = async () => {
+  const z = await buildZip(); if (!z.n) { toast('Пока нечего выгружать'); return; }
+  const file = new File([z.blob], z.name, { type: 'application/zip' });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: z.name }); return; }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  ACTIONS.save(null, null, z);
+};
+ACTIONS.save = async (a, e, pre) => {
+  const z = pre || await buildZip(); if (!z.n) { toast('Пока нечего выгружать'); return; }
+  try {
+    const url = URL.createObjectURL(z.blob), link = document.createElement('a');
+    link.href = url; link.download = z.name; document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast('Файл ' + z.name + ' сохраняется в «Загрузки»');
+  } catch (err) { toast('Этот браузер не дал сохранить файл'); }
+};
+
+/* ---------- экран: настройки ---------- */
+function screenSettings() {
+  const iv = store.get('interval', 1), th = store.get('theme', 'auto'), demo = GPS.demo();
+  app.innerHTML = `${header('Настройки', '', { back: true })}
+  <div class="card sec"><div class="label">Машина в данных</div><div class="num" style="font-family:var(--display);font-size:22px;font-weight:600">${esc(carId())}</div><p class="small muted">Стоит вместо имени водителя во всех выгрузках.</p></div>
+  <div class="sec"><div class="label">Точки GPS</div><div class="seg" role="group" aria-label="Как часто записывать GPS">${[1, 2, 5].map(v => `<button data-act="iv" data-v="${v}" aria-pressed="${v === iv}">раз в ${v} с</button>`).join('')}</div>
+  <p class="small muted">Раз в секунду точнее всего для пробок. iPhone сам решает, как часто отдавать точки браузеру, обычно около раза в секунду в движении.</p></div>
+  <div class="sec"><div class="label">Оформление</div><div class="seg" role="group" aria-label="Тема">${[['auto', 'Как в iPhone'], ['dark', 'Тёмная'], ['light', 'Светлая']].map(([k, n]) => `<button data-act="th" data-v="${k}" aria-pressed="${k === th}">${n}</button>`).join('')}</div></div>
+  <div class="sec"><div class="label">Демо</div>
+  <label class="check"><input type="checkbox" id="demo" ${demo ? 'checked' : ''}> Демо-GPS: машина едет сама, в 8 раз быстрее</label>
+  <p class="small muted">Чтобы посмотреть приложение, не выходя из дома. Демо-поездки помечены и не смешиваются с настоящими в выгрузке: у них номер машины DEMO.</p>
+  <div class="btns"><button class="btn" data-act="sample">Добавить пример данных</button><button class="btn" data-act="unsample">Убрать демо-данные</button></div></div>
+  <div class="sec"><div class="label">Что iPhone не даёт веб-приложению</div>
+  <p class="small">Safari останавливает запись GPS, когда экран заблокирован или открыто другое приложение. Поэтому во время поездки держите приложение на экране, на держателе, с зарядкой. Приложение просит iPhone не гасить экран. Паузы в записи отмечаются в поездке и в выгрузке (gap_s).</p>
+  <p class="small">Время берётся из часов телефона, а не из GPS, как в Android-версии. Уведомлений о конце поездки нет, итог появляется на экране.</p></div>
+  <button class="btn danger" data-act="wipe">Удалить все поездки и маршруты</button>
+  <p class="foot">Тест пробок, веб-версия ${VERSION}. Улицы © участники OpenStreetMap (ODbL).</p>`;
+  $('#demo').onchange = e => { store.set('demo', e.target.checked); GPS.restart(); toast(e.target.checked ? 'Демо-GPS включён: вы на площади Республики' : 'Демо выключено, работает настоящий GPS'); };
+}
+ACTIONS.iv = a => { store.set('interval', Number(a.dataset.v)); document.querySelectorAll('[data-act=iv]').forEach(b => b.setAttribute('aria-pressed', b === a)); };
+ACTIONS.th = a => { store.set('theme', a.dataset.v); applyTheme(); document.querySelectorAll('[data-act=th]').forEach(b => b.setAttribute('aria-pressed', b === a)); };
+ACTIONS.wipe = () => confirmSheet('Удалить все данные?', 'Все поездки, точки и маршруты на этом телефоне будут удалены. Сначала сделайте экспорт, если данные нужны.', 'Удалить всё', async () => {
+  for (const s of STORES) for (const x of await DB.all(s)) await DB.del(s, x.id);
+  toast('Удалено'); go('main', true);
+}, true);
+ACTIONS.unsample = async () => {
+  const trips = (await DB.all('trips')).filter(t => t.demo);
+  for (const t of trips) await DB.delTrip(t.id);
+  for (const r of (await DB.all('routes')).filter(r => r.demo)) await DB.del('routes', r.id);
+  toast('Убрано демо-поездок: ' + trips.length);
+};
+ACTIONS.sample = async () => {
+  if (!window.CITY) { toast('Улицы ещё загружаются, попробуйте через секунду'); return; }
+  toast('Строим пример поездок…');
+  const n = await makeSample();
+  toast('Добавлено: 3 маршрута и ' + n + ' демо-поездок'); go('history');
+};
+/** Пример данных: три маршрута по Кентрону и поездки за последние две недели, с треками по настоящим улицам. */
+async function makeSample() {
+  const SR = [
+    { name: 'Площадь Республики → Каскад', from: [40.17765, 44.51255], to: [40.19105, 44.51520] },
+    { name: 'Оперный театр → Сасунци Давид', from: [40.18620, 44.51480], to: [40.15610, 44.50930] },
+    { name: 'Ереван Молл → Площадь Республики', from: [40.16420, 44.48520], to: [40.17765, 44.51255] }
+  ];
+  let count = 0; const now = Date.now(); let rng = 7;
+  const rnd = () => { rng = (rng * 16807) % 2147483647; return rng / 2147483647; };
+  for (const s of SR) {
+    const rid = await DB.put('routes', { name: s.name, lat: s.to[0], lon: s.to[1], radius: 60, demo: true });
+    const road = T.cityRoute(window.CITY, s.from[0], s.from[1], s.to[0], s.to[1]); if (!road) continue;
+    const line = road.line, cum = cumLen(line), total = cum[cum.length - 1];
+    const hist = [];
+    for (let k = 0; k < 6; k++) {
+      const day = new Date(now - (13 - k * 2) * 86400000), peak = k % 2 === 0;
+      day.setHours(peak ? 8 + (k % 3 ? 1 : 0) : 13 + (k % 3), Math.floor(rnd() * 50), 0, 0);
+      const startMs = day.getTime();
+      const jam = peak || rnd() < 0.3, prof = speedProfile(total, jam).map(p => ({ t: p.t * (0.85 + rnd() * 0.35), s: p.s }));
+      prof[prof.length - 1].t = prof[prof.length - 2].t + 40;
+      const est = T.estimate(hist, startMs, T.dist(s.from[0], s.from[1], s.to[0], s.to[1]));
+      const pts = []; let arriveT = null;
+      for (let tt = 0; tt <= prof[prof.length - 1].t; tt += 2) {
+        let pos = prof.length - 1; for (let i = 0; i < prof.length; i++) if (prof[i].t > tt) { pos = i; break; }
+        const a = prof[Math.max(0, pos - 1)], b = prof[pos], q = b.t > a.t ? Math.min(1, (tt - a.t) / (b.t - a.t)) : 1, ss = a.s + (b.s - a.s) * q;
+        const [la, lo] = alongLine(line, cum, ss);
+        pts.push({ t: startMs + tt * 1000, tDev: startMs + tt * 1000, lat: la + (rnd() - .5) * 2e-5, lon: lo + (rnd() - .5) * 2e-5, acc: 5 + rnd() * 5, speed: (b.s - a.s) / Math.max(1, b.t - a.t), heading: null, alt: 990 });
+        if (arriveT == null && T.dist(la, lo, s.to[0], s.to[1]) < 50 && tt > 60) arriveT = startMs + tt * 1000 + 4000;
+      }
+      const endMs = arriveT || pts[pts.length - 1].t, dur = (endMs - startMs) / 1000;
+      const yaMin = Math.max(1, Math.round(dur / 60 * (peak ? 0.7 + rnd() * 0.45 : 0.8 + rnd() * 0.45)));
+      const t = { uid: 'DEMO-' + startMs.toString(36).toUpperCase(), carId: 'DEMO', routeId: rid, routeName: s.name, startMs, endMs, startLat: s.from[0], startLon: s.from[1],
+        endLat: s.to[0], endLon: s.to[1], destLat: s.to[0], destLon: s.to[1], etaS: est ? est.etaS : null, p90S: est ? est.p90S : null, method: est ? est.method : null, n: est ? est.n : 0,
+        yandexMin: yaMin, status: 'done', endReason: 'arrived', distanceM: total, pointCount: pts.length, valid: true, intervalS: 2, timeSource: 'device', gapS: 0, demo: true };
+      const tid = await DB.put('trips', t);
+      for (const p of pts) p.tripId = tid;
+      await DB.putMany('points', pts);
+      if (jam && rnd() < 0.5) await DB.put('events', { tripId: tid, t: startMs + Math.round(prof[3].t * 1000), type: 'closure', lat: null, lon: null });
+      hist.push({ startMs, durationS: Math.round(dur) });
+      count++;
+    }
+  }
+  return count;
+}
+
+function waitCity() { return new Promise((res, rej) => { let n = 0; const t = setInterval(() => { if (window.CITY) { clearInterval(t); res(); } else if (window.CITY_ERR || ++n > 100) { clearInterval(t); rej(); } }, 100); }); }
+/* ---------- тема ---------- */
+const mq = matchMedia('(prefers-color-scheme: light)');
+function applyTheme() {
+  const th = store.get('theme', 'auto');
+  const t = th === 'auto' ? (mq.matches ? 'light' : 'dark') : th;
+  document.documentElement.dataset.theme = t;
+  const m = document.querySelector('meta[name=theme-color]'); if (m) m.content = t === 'light' ? '#ECE4D8' : '#14110F';
+  CityMapView.redrawAll();
+}
+mq.addEventListener && mq.addEventListener('change', applyTheme);
+
+/* ---------- запуск ---------- */
+(async () => {
+  applyTheme();
+  // Внутри окна Claude (предпросмотр) GPS не работает: включаем демо и пример данных.
+  let framed = false; try { framed = window.top !== window; } catch (e) { framed = true; }
+  if (framed && store.get('demo') == null) store.set('demo', true);
+  await DB.open();
+  if (framed && store.get('consent', false) && !(await DB.all('routes')).length) await waitCity().then(makeSample).catch(() => { });
+  await loadRoutes();
+  if (store.get('consent', false)) { GPS.start(); await REC.resume(); }
+  render();
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
+  setInterval(() => { if (SCREEN === 'main') { const g = $('#gps'); if (g) g.innerHTML = gpsLine(); } }, 5000);
+  document.fonts && document.fonts.ready.then(() => CityMapView.redrawAll());
+})();
+window.TT = { DB, REC, GPS, store, makeSample, go, clock };
+}
