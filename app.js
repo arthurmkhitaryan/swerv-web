@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const F = T.fmt;
 const app = $('#app');
-const VERSION = '0.5-web';
+const VERSION = '0.6-web';
 
 /* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
 const mem = {};
@@ -172,10 +172,10 @@ const REC = {
     clearInterval(this.timer); this.timer = setInterval(() => this.tick(), 1000);
     wakeLock(true);
   },
-  async start(route, yandexMin, plan) {
+  async start(route, yandexMin, plan, yandexSrc) {
     const now = clock.now(), f = GPS.fresh();
-    const hist = await routeHistory(route.id);
-    const est = T.estimate(hist, now, f ? T.dist(f.lat, f.lon, route.lat, route.lon) : NaN);
+    let est = null;
+    try { est = await ourEstimate(route, f, now); } catch (e) { est = T.estimate(await routeHistory(route.id), now, f ? T.dist(f.lat, f.lon, route.lat, route.lon) : NaN); }
     const car = carId(), demo = GPS.demo();
     const t = {
       uid: (demo ? 'DEMO' : car) + '-' + now.toString(36).toUpperCase(), carId: demo ? 'DEMO' : car, routeId: route.id, routeName: route.name,
@@ -183,6 +183,9 @@ const REC = {
       destLat: route.lat, destLon: route.lon, etaS: est ? est.etaS : null, p90S: est ? est.p90S : null, method: est ? est.method : null, n: est ? est.n : 0,
       yandexMin, status: 'active', endReason: null, distanceM: 0, pointCount: 0, valid: true, intervalS: store.get('interval', 1), timeSource: 'device', gapS: 0, demo,
       // Выбранный вариант дороги (для карты в пути); в экспорт не идёт, формат поездок прежний.
+      // Прогноз по участкам на старте: время по карте и условия, чтобы потом учиться на ошибке. В экспорт: day_type, weather.
+      model: est && est.rawS ? { rawS: est.rawS, cond: est.cond || [] } : null, weather: est && est.weather || null,
+      dayType: T.Learn.dayType(now, extraHolidays()), yandexSource: yandexSrc || (yandexMin != null ? 'manual' : null),
       plan: plan ? { kind: plan.kind, label: plan.label, meters: Math.round(plan.meters), secs: Math.round(plan.secs), line: plan.line.map(x => Math.round(x * 1e5) / 1e5) } : null
     };
     await DB.put('trips', t);
@@ -396,21 +399,57 @@ function screenConsent() {
 /* ---------- варианты дороги, как в навигаторе (router.js) ---------- */
 const PLAN = { list: null, sel: 0, routeId: null, key: null, busy: false };
 /** Скорости своих поездок в то же время суток (час пик или нет): медленные места на карте и в выборе пути. */
-async function speedGrid() {
-  const peak = T.isPeak(clock.now());
-  if (PLAN.grid && PLAN.gridPeak === peak && Date.now() - PLAN.gridAt < 600000) return PLAN.grid;
-  const trips = (await DB.all('trips')).filter(t => t.status === 'done' && t.valid !== false && T.isPeak(t.startMs) === peak);
+/** Модель участков улиц по всем своим поездкам (learn.js); пересобирается, когда появляются новые поездки. */
+async function learnedModel() {
+  const trips = (await DB.all('trips')).filter(t => t.status === 'done' && t.valid !== false && t.endMs);
+  const key = trips.length + '|' + (trips.length ? Math.max(...trips.map(t => t.endMs)) : 0) + '|' + extraHolidays().join(',');
+  if (PLAN.model && PLAN.modelKey === key) return PLAN.model;
   const list = [];
-  for (const t of trips) list.push({ startMs: t.startMs, destLat: t.destLat, destLon: t.destLon, points: await DB.byTrip('points', t.id) });
-  PLAN.grid = T.Router.speedGrid(list, peak); PLAN.gridPeak = peak; PLAN.gridAt = Date.now();
-  return PLAN.grid;
+  for (const t of trips) list.push({ startMs: t.startMs, durationS: T.durationS(t), destLat: t.destLat, destLon: t.destLon, model: t.model || null, weather: t.weather || null, points: await DB.byTrip('points', t.id) });
+  PLAN.model = T.Learn.build(list, extraHolidays()); PLAN.modelKey = key;
+  return PLAN.model;
+}
+const extraHolidays = () => store.get('holidays', []);
+/** Скорости своих поездок на момент ms ложатся на граф улиц (пересчёт только при смене часа, типа дня или модели). */
+async function routerAt(ms) {
+  const rt = T.Router.build(window.CITY), fn = T.Learn.speedFn(await learnedModel(), ms, extraHolidays());
+  if (rt.gridRef !== fn.key) { T.Router.applySpeeds(rt, fn); rt.gridRef = fn.key; }
+  return rt;
+}
+/** Погода на старте (Open-Meteo), не чаще раза в 15 минут. */
+const WEATHER = { at: 0, v: null };
+async function weatherNow(lat, lon) {
+  if (GPS.demo()) return null;
+  if (Date.now() - WEATHER.at < 900000) return WEATHER.v;
+  WEATHER.at = Date.now(); WEATHER.v = await T.Learn.weather(lat, lon);
+  return WEATHER.v;
+}
+/** Наш прогноз: участки улиц со своими скоростями на это время, поправка на ошибки и условия, вместе с профилем маршрута. */
+const OUR = { key: null, v: null };
+async function ourEstimate(r, f, ms) {
+  const prof = T.estimate(await routeHistory(r.id), ms, f ? T.dist(f.lat, f.lon, r.lat, r.lon) : NaN);
+  if (!f || !T.cityCovers(f.lat, f.lon) || !T.cityCovers(r.lat, r.lon)) return prof;
+  if (!window.CITY && !window.CITY_ERR) { try { await waitCity(); } catch (e) { } }
+  if (!window.CITY) return prof;
+  const m = await learnedModel(), w = await weatherNow(f.lat, f.lon);
+  const key = r.id + '|' + T.Learn.cell(f.lat, f.lon) + '|' + T.Learn.speedFn(m, ms, extraHolidays()).key + '|' + (w ? w.cls : '') + '|' + (prof ? prof.n + ':' + prof.etaS : '');
+  if (OUR.key === key) return OUR.v;
+  await routerAt(ms);
+  const v = T.Router.variants(window.CITY, f.lat, f.lon, r.lat, r.lon, { only: 'fast' });
+  let est = prof;
+  if (v && v.length) {
+    const seg = T.Learn.estimate(m, v[0], v[0].learned, ms, w, extraHolidays());
+    est = T.Learn.blend(seg, prof && prof.n >= 3 ? prof : null);
+    est.weather = w;
+  }
+  OUR.key = key; OUR.v = est;
+  return est;
 }
 async function routeVariants(a, b, c, d) {
   // Улицы Армении грузятся отдельно: дождёмся их, иначе первый расчёт уйдёт в OSRM.
   if (!window.CITY && !window.CITY_ERR && T.cityCovers(a, b) && T.cityCovers(c, d)) { try { await waitCity(); } catch (e) { } }
   if (window.CITY && T.cityCovers(a, b) && T.cityCovers(c, d)) {
-    const rt = T.Router.build(window.CITY), grid = await speedGrid();
-    if (rt.gridRef !== grid) { T.Router.applySpeeds(rt, grid); rt.gridRef = grid; }
+    await routerAt(clock.now());
     const list = T.Router.variants(window.CITY, a, b, c, d);
     if (list && list.length) { const v = T.Router.vias(window.CITY, list); list.forEach((x, i) => { x.via = v[i]; }); return list; }
   }
@@ -498,14 +537,15 @@ async function screenMain() {
   <div class="sec"><div class="label">2 · Прогнозы на старте</div>
     <div id="eta"></div>
     <div class="field"><label for="ya">Яндекс Навигатор показывает</label><div class="suffix"><input id="ya" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="например, 14"><span>мин</span></div></div>
-    <p class="small muted">Откройте Яндекс Навигатор с тем же финишем и впишите его время прямо перед выездом.</p>
+    <p class="small muted" id="yanote">${store.get('yaKey', '') ? 'Время Яндекса подставится само, когда будет GPS. Его можно исправить вручную.' : 'Откройте Яндекс Навигатор с тем же финишем и впишите его время прямо перед выездом. Или введите ключ Яндекса в настройках, и время будет подставляться само.'}</p>
   </div>
   <div class="sec"><button class="go" data-act="start" ${sel ? '' : 'disabled'}><span>Начать поездку</span>${ICON.arrow}</button>
   <p class="small muted">Нажмите в момент выезда. Поездка закончится сама в радиусе финиша. Экран должен оставаться включённым, а приложение открытым: так Safari продолжает писать GPS.</p></div>
   <div class="rows"><button class="row" data-act="history"><span class="grow"><span class="t1">История и экспорт</span><span class="t2 num">${sc ? 'Средняя ошибка: наш ' + F.dec1(sc.maeOur) + ' мин · Яндекс ' + F.dec1(sc.maeYa) + ' мин · ' + sc.n + ' ' + plural(sc.n, 'поездка', 'поездки', 'поездок') : trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' записано'}</span></span>${ICON.chev}</button></div>
   <p class="foot">Данные хранятся только на этом телефоне · версия ${VERSION}</p>`;
   const ya = $('#ya'); ya.value = store.get('ya', '') || '';
-  ya.oninput = () => store.set('ya', ya.value.replace(/\D/g, ''));
+  ya.oninput = () => { store.set('ya', ya.value.replace(/\D/g, '')); YA.typed = true; };
+  YA.typed = !!ya.value; YA.key = null;
   MAIN.sel = sel; updateMainEta();
   PLAN.map = mountMap('#pmap', { label: 'Варианты дороги до финиша', onRoute: i => pickPlan(i) });
   PLAN.box = $('#plans'); PLAN.note = $('#plannote'); PLAN.key = null;
@@ -521,18 +561,35 @@ async function updateMainEta() {
   const f = GPS.fresh();
   for (const x of ROUTES) { const d = document.querySelector(`[data-dist="${x.id}"]`); if (d && f) { const base = d.dataset.base || d.textContent; d.dataset.base = base; d.textContent = 'финиш ' + distWords(T.dist(f.lat, f.lon, x.lat, x.lon)) + ' по прямой · ' + base; } }
   if (!r) { el.innerHTML = '<p class="muted">Наш прогноз появится, когда выберете маршрут.</p>'; return; }
-  const est = T.estimate(await routeHistory(r.id), clock.now(), f ? T.dist(f.lat, f.lon, r.lat, r.lon) : NaN);
+  const est = await ourEstimate(r, f, clock.now());
+  if (SCREEN !== 'main' || MAIN.sel !== r.id) return;
+  autoYandex(r, f);
   if (!est) { el.innerHTML = '<div class="label">Наш прогноз</div><p class="muted">Нужен GPS или хотя бы 3 поездки по маршруту.</p>'; return; }
   const arr = clock.now() + est.etaS * 1000, late = clock.now() + est.p90S * 1000;
   const lo = Math.max(0, est.etaS - (est.p90S - est.etaS)), span = Math.max(1, est.p90S * 1.15);
   el.innerHTML = `<div class="eta"><div><div class="label">Наш прогноз</div><div class="v num">${Math.round(est.etaS / 60)}<small> мин</small></div></div><div class="r"><span class="small muted">не дольше</span><b class="num">${Math.round(est.p90S / 60)} мин</b></div></div>
     <div class="band" aria-hidden="true"><i style="left:${lo / span * 100}%;width:${(est.p90S - lo) / span * 100}%"></i><b style="left:calc(${est.etaS / span * 100}% - 2px)"></b></div>
-    <p class="small muted num">Приедете около ${F.clock(arr)}, не позже ${F.clock(late)} · ${esc(est.method)}</p>`;
+    <p class="small muted num">Приедете около ${F.clock(arr)}, не позже ${F.clock(late)} · ${esc(est.method)}${est.weather ? ' · погода: ' + esc(T.Learn.WEATHER_LABEL[est.weather.cls]) : ''}</p>`;
 }
 const distWords = m => m < 1000 ? Math.round(m / 10) * 10 + ' м' : F.km(m);
 GPS.subs.add(() => { if (SCREEN === 'main') { updateMainEta(); updatePlans(false); } if (SCREEN === 'route') ROUTE_ED.gps && ROUTE_ED.gps(); });
 ACTIONS.pick = a => { MAIN.sel = Number(a.dataset.id); store.set('route', MAIN.sel); document.querySelectorAll('[data-act=pick]').forEach(b => b.setAttribute('aria-checked', b === a)); updateMainEta(); updatePlans(true); };
 ACTIONS.settings = () => go('settings');
+/** Время Яндекса по API: подставляется в поле, если его не вписали руками; обновляется раз в 2 минуты или при отъезде на 300 м. */
+const YA = { at: 0, min: null, routeId: null, from: null, busy: false, typed: false, key: null };
+async function autoYandex(r, f) {
+  const key = store.get('yaKey', ''); const box = $('#ya'), note = $('#yanote');
+  if (!key || !f || !box || YA.busy || GPS.demo()) return;
+  if (YA.typed && box.value && box.value !== String(YA.min)) return;
+  if (YA.routeId === r.id && YA.from && Date.now() - YA.at < 120000 && T.dist(YA.from.lat, YA.from.lon, f.lat, f.lon) < 300) return;
+  YA.busy = true;
+  const res = await T.Learn.yandex(key, f.lat, f.lon, r.lat, r.lon);
+  YA.busy = false; YA.at = Date.now(); YA.routeId = r.id; YA.from = { lat: f.lat, lon: f.lon };
+  if (SCREEN !== 'main' || MAIN.sel !== r.id) return;
+  if (res.min != null) { YA.min = res.min; if (!YA.typed || !box.value || box.value === String(YA.min)) { box.value = res.min; YA.typed = false; }
+    if (note) note.textContent = 'Время Яндекса подставлено само в ' + F.clock(Date.now()) + (res.traffic === 'realtime' ? ', с пробками сейчас' : '') + '. Его можно исправить вручную.'; }
+  else if (note) note.textContent = 'Время Яндекса не подставилось: ' + res.error + '. Впишите его вручную из Навигатора.';
+}
 ACTIONS.history = () => go('history');
 ACTIONS.addroute = () => go('route-new');
 ACTIONS.editroute = () => MAIN.sel && go('route-' + MAIN.sel);
@@ -541,7 +598,8 @@ ACTIONS.start = async () => {
   const r = ROUTES.find(x => x.id === MAIN.sel); if (!r) { toast('Сначала выберите маршрут'); return; }
   const yv = ($('#ya').value || '').replace(/\D/g, ''), ya = yv ? Number(yv) : null;
   const plan = PLAN.routeId === r.id && PLAN.list ? PLAN.list[PLAN.sel] : null;
-  const doStart = async () => { store.set('ya', ''); await REC.start(r, ya, plan); go('trip', true); };
+  const auto = YA.min != null && ya === YA.min && YA.routeId === r.id && Date.now() - YA.at < 300000;
+  const doStart = async () => { store.set('ya', ''); await REC.start(r, ya, plan, auto ? 'api' : null); go('trip', true); };
   if (ya == null) confirmSheet('Без времени Яндекса?', 'Эта поездка не попадёт в сравнение с Яндексом. Обычно время из Навигатора вписывают перед выездом.', 'Начать без него', doStart);
   else if (ya < 1 || ya > 300) toast('Впишите минуты из Яндекса, от 1 до 300');
   else if (!GPS.fresh() && !GPS.demo()) confirmSheet('GPS ещё ищет спутники', 'Можно начать: старт запишется сейчас, а трек начнётся с первой точки.', 'Начать', doStart);
@@ -879,6 +937,12 @@ function screenSettings() {
   <div class="sec"><div class="label">Точки GPS</div><div class="seg" role="group" aria-label="Как часто записывать GPS">${[1, 2, 5].map(v => `<button data-act="iv" data-v="${v}" aria-pressed="${v === iv}">раз в ${v} с</button>`).join('')}</div>
   <p class="small muted">Раз в секунду точнее всего для пробок. iPhone сам решает, как часто отдавать точки браузеру, обычно около раза в секунду в движении.</p></div>
   <div class="sec"><div class="label">Оформление</div><div class="seg" role="group" aria-label="Тема">${[['auto', 'Как в iPhone'], ['dark', 'Тёмная'], ['light', 'Светлая']].map(([k, n]) => `<button data-act="th" data-v="${k}" aria-pressed="${k === th}">${n}</button>`).join('')}</div></div>
+  <div class="sec"><div class="label">Время Яндекса само</div>
+  <div class="field"><label for="yakey">Ключ Яндекс Router API</label><input id="yakey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ключ из кабинета разработчика Яндекса" value="${esc(store.get('yaKey', ''))}"></div>
+  <p class="small muted">С ключом время Яндекса на старте подставляется само, с текущими пробками. Ключ хранится только на этом телефоне и в выгрузку не попадает. Получить его: developer.tech.yandex.ru, сервис «Router API».</p></div>
+  <div class="sec"><div class="label">Факторы прогноза</div><div id="factors"><p class="small muted">Считаем по поездкам…</p></div>
+  <div class="field"><label for="hol">Дополнительные нерабочие дни</label><input id="hol" placeholder="например: 2027-04-26, 2027-05-10" value="${esc(extraHolidays().join(', '))}"></div>
+  <p class="small muted">Когда правительство переносит рабочий день или объявляет выходной, впишите дату. Праздники по закону уже в списке.</p></div>
   <div class="sec"><div class="label">Демо</div>
   <label class="check"><input type="checkbox" id="demo" ${demo ? 'checked' : ''}> Демо-GPS: машина едет сама, в 8 раз быстрее</label>
   <p class="small muted">Чтобы посмотреть приложение, не выходя из дома. Демо-поездки помечены и не смешиваются с настоящими в выгрузке: у них номер машины DEMO.</p>
@@ -888,7 +952,31 @@ function screenSettings() {
   <p class="small">Время берётся из часов телефона, а не из GPS, как в Android-версии. Уведомлений о конце поездки нет, итог появляется на экране.</p></div>
   <button class="btn danger" data-act="wipe">Удалить все поездки и маршруты</button>
   <p class="foot">Тест пробок, веб-версия ${VERSION}. Улицы © участники OpenStreetMap (ODbL).</p>`;
+  $('#yakey').onchange = e => { store.set('yaKey', e.target.value.trim()); YA.min = null; toast(e.target.value.trim() ? 'Ключ сохранён на этом телефоне' : 'Ключ удалён'); };
+  $('#hol').onchange = e => { const d = (e.target.value.match(/\d{4}-\d{2}-\d{2}/g) || []); store.set('holidays', d); e.target.value = d.join(', '); toast(d.length ? 'Дней добавлено: ' + d.length : 'Список пуст'); showFactors(); };
+  showFactors();
   $('#demo').onchange = e => { store.set('demo', e.target.checked); GPS.restart(); toast(e.target.checked ? 'Демо-GPS включён: вы на площади Республики' : 'Демо выключено, работает настоящий GPS'); };
+}
+/** Что прогноз знает о Ереване: стартовый список и то, чему научился по поездкам. */
+async function showFactors() {
+  const el = $('#factors'); if (!el) return;
+  let m = null; try { m = await learnedModel(); } catch (e) { }
+  if (!$('#factors')) return;
+  const L = T.Learn, n2 = x => x.toFixed(2).replace('.', ','), fx = c => { const x = m && m.factors[c]; return x ? '×' + n2(x.f) + (x.own ? ' (по ' + x.n + ' своим поездкам)' : ' (стартовое, своих поездок ' + x.n + ' из 3)') : '—'; };
+  const today = L.dayType(Date.now(), extraHolidays());
+  const rows = [
+    ['Сегодня', L.DAY_LABEL[today] + (L.isSchoolRun(Date.now(), extraHolidays()) ? ', школьный час' : '')],
+    ['Участки улиц', m ? m.cells.size + ' клеток по ' + m.trips + ' ' + plural(m.trips, 'поездке', 'поездкам', 'поездкам') : 'пока нет поездок'],
+    ['Поправка на ошибки', m && m.nFit >= 3 ? '×' + n2(m.k) + ' по ' + m.nFit + ' поездкам, «не дольше» ×' + n2(m.spread) : 'стартовая ×1,15, нужны 3 поездки с новым прогнозом'],
+    ['Дождь', fx('rain')], ['Снег', fx('snow')], ['Праздник', fx('holiday')], ['Школьный час 8:00–9:15 и 13:30–15:30', fx('school_run')],
+    ['Праздники по закону', '1–2 и 6, 28 января; 8 марта; 24 апреля; 1, 9, 28 мая; 5 июля; 21 сентября; 31 декабря'],
+    ['Учебный год', '1 сентября – 31 мая, каникулы примерно 25–31 октября и 25 декабря – 7 января']
+  ];
+  const seen = new Set(), uniq = (arr, f) => arr.filter(x => { const k = f(x); if (seen.has(k)) return false; seen.add(k); return true; });
+  const rec = m ? uniq(m.recurring.slice().sort((a, b) => b.days - a.days || b.ratio - a.ratio), g => g.when + g.h + g.venue).slice(0, 4).map(g => 'медленно по ' + g.when + ' около ' + g.h + ':00' + (g.venue ? ' у места «' + g.venue + '»' : '') + ', ' + g.days + ' ' + plural(g.days, 'раз', 'раза', 'раз') + ' (в ' + g.ratio.toFixed(1).replace('.', ',') + ' раза медленнее обычного)') : [];
+  const one = m ? uniq(m.oneOff, o => o.t + o.venue).slice(-3).map(o => o.t.slice(8, 10) + '.' + o.t.slice(5, 7) + ' около ' + o.h + ':00: замедление у места «' + o.venue + '» (матч или концерт?)') : [];
+  el.innerHTML = `<div class="rows">${rows.map(([a, b]) => `<div class="row" style="cursor:default"><span class="grow"><span class="t1">${esc(a)}</span><span class="t2">${esc(b)}</span></span></div>`).join('')}</div>
+    <p class="small muted">${rec.length ? 'Приложение само нашло: ' + esc(rec.join('; ')) + '.' : 'Повторяющиеся замедления приложение найдёт само, когда одно место будет медленным в тот же день недели и час хотя бы дважды.'}${one.length ? ' Разовые: ' + esc(one.join('; ')) + '.' : ''}</p>`;
 }
 ACTIONS.iv = a => { store.set('interval', Number(a.dataset.v)); document.querySelectorAll('[data-act=iv]').forEach(b => b.setAttribute('aria-pressed', b === a)); };
 ACTIONS.th = a => { store.set('theme', a.dataset.v); applyTheme(); document.querySelectorAll('[data-act=th]').forEach(b => b.setAttribute('aria-pressed', b === a)); };

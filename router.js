@@ -168,26 +168,34 @@ R.speedGrid = function (trips, peak) {
   return grid;
 };
 
-/** Время каждого куска с учётом своих поездок (медленнее, чем без пробок, — берём медленное). */
+/** Время каждого куска с учётом своих поездок. grid — Map клетка → скорость (старый вариант: берём, только если медленнее)
+ *  или функция (широта, долгота, курс) → скорость из learn.js: тогда скорость своих поездок берётся и когда она выше
+ *  (до 1,4 скорости по знаку), а eLearn хранит долю куска, где были свои данные. */
 R.applySpeeds = function (rt, grid) {
-  const c = rt.c;
-  if (!grid || !grid.size) { rt.eTime = rt.eFree; rt.eLevel = null; return 0; }
-  const eTime = new Float32Array(rt.E), eLevel = new Uint8Array(rt.E);
+  const c = rt.c, fn = typeof grid === 'function' ? grid : null;
+  if (!grid || (!fn && !grid.size) || (fn && !fn.cells.size)) { rt.eTime = rt.eFree; rt.eLevel = null; rt.eLearn = null; return 0; }
+  const eTime = new Float32Array(rt.E), eLevel = new Uint8Array(rt.E), eLearn = fn ? new Float32Array(rt.E) : null;
   let used = 0;
   for (let e = 0; e < rt.E; e++) {
     const k0 = rt.eK0[e], k1 = rt.eK1[e], st = k1 > k0 ? 1 : -1, w = rt.eWay[e];
     const vFree = Math.max(5, c.speed[w]) * FLOW[c.cls[w]] / 3.6;
-    let secs = 0, hit = false;
+    let secs = 0, hit = false, lm = 0;
     for (let k = k0; k !== k1; k += st) {
       const d = Math.abs(rt.cum[k + st] - rt.cum[k]);
-      const la = (c.lat[k] + c.lat[k + st]) / 2e5, lo = (c.lon[k] + c.lon[k + st]) / 2e5;
-      const v = grid.get(Math.floor(la / CELL_LAT) * 1000000 + Math.floor(lo / CELL_LON));
-      if (v != null && v < vFree) { secs += d / Math.max(1, v); hit = true; } else secs += d / vFree;
+      const la = (c.lat[k] + c.lat[k + st]) / 2e5, lo = (c.lon[k] + c.lon[k + st]) / 2e5, key = Math.floor(la / CELL_LAT) * 1000000 + Math.floor(lo / CELL_LON);
+      if (fn) {
+        let v = fn.cells.has(key) ? fn(la, lo, bearing(c.lat[k], c.lon[k], c.lat[k + st], c.lon[k + st])) : undefined;
+        if (v != null) { v = Math.max(1, Math.min(v, vFree * 1.4)); secs += d / v; lm += d; if (v < vFree * 0.95) hit = true; } else secs += d / vFree;
+      } else {
+        const v = grid.get(key);
+        if (v != null && v < vFree) { secs += d / Math.max(1, v); hit = true; } else secs += d / vFree;
+      }
     }
     eTime[e] = Math.min(secs, rt.eFree[e] * 8);
+    if (eLearn) eLearn[e] = rt.eM[e] > 0 ? Math.min(1, lm / rt.eM[e]) : 0;
     if (hit) { used++; const r = eTime[e] / Math.max(0.1, rt.eFree[e]); eLevel[e] = r > 3 ? 3 : r > 1.9 ? 2 : r > 1.3 ? 1 : 0; }
   }
-  rt.eTime = eTime; rt.eLevel = eLevel;
+  rt.eTime = eTime; rt.eLevel = eLevel; rt.eLearn = eLearn;
   return used;
 };
 
@@ -291,7 +299,7 @@ function segOf(rt, e) {
 /** Линия, длина и время найденного пути (время без «нежеланий», только дорога и повороты). */
 function describe(rt, p) {
   const c = rt.c, line = [], levels = [];
-  let meters = 0, secs = 0;
+  let meters = 0, secs = 0, learned = 0;
   const E = p.edges;
   for (let i = 0; i < E.length; i++) {
     const e = E[i], k0 = rt.eK0[e], k1 = rt.eK1[e], st = k1 > k0 ? 1 : -1;
@@ -299,7 +307,7 @@ function describe(rt, p) {
     if (i === 0 && !onEdge(rt, e, a)) a = k0;
     if (i === E.length - 1 && !onEdge(rt, e, b)) b = k1;
     const part = rt.eM[e] > 0 ? Math.abs(rt.cum[b] - rt.cum[a]) / rt.eM[e] : 0;
-    meters += rt.eM[e] * part; secs += rt.eTime[e] * part;
+    meters += rt.eM[e] * part; secs += rt.eTime[e] * part; if (rt.eLearn) learned += rt.eLearn[e] * rt.eM[e] * part;
     if (i > 0) secs += turnSecs(rt, E[i - 1], e);
     const lvl = rt.eLevel ? rt.eLevel[e] : 0;
     for (let k = a; ; k += st) {
@@ -308,7 +316,7 @@ function describe(rt, p) {
       if ((st > 0 && k > b) || (st < 0 && k < b)) break;
     }
   }
-  return { line, levels, meters, secs, edges: E };
+  return { line, levels, meters, secs, edges: E, learned: meters > 0 ? learned / meters : 0 };
 }
 function onEdge(rt, e, k) {
   if (rt.eWay[e] < 0) return false;

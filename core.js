@@ -173,7 +173,7 @@ T.csvCell = function (v) {
 T.csvLine = (...cells) => cells.map(T.csvCell).join(',') + '\n';
 T.TRIPS_HEADER = 'trip_uid,car_id,route_id,route_name,start_iso,end_iso,start_ms,end_ms,duration_s,' +
   'our_eta_s,our_p90_s,our_method,our_n,yandex_eta_min,yandex_eta_s,err_our_s,err_yandex_s,end_reason,valid,peak,' +
-  'distance_m,point_count,interval_s,time_source,start_lat,start_lon,end_lat,end_lon,dest_lat,dest_lon,events,gap_s,platform\n';
+  'distance_m,point_count,interval_s,time_source,start_lat,start_lon,end_lat,end_lon,dest_lat,dest_lon,events,gap_s,platform,yandex_source,day_type,weather,map_s\n';
 T.durationS = t => t.endMs == null ? null : Math.round((t.endMs - t.startMs) / 1000);
 T.tripRow = function (t, events) {
   const dur = T.durationS(t), ya = t.yandexMin != null ? t.yandexMin * 60 : null;
@@ -181,7 +181,8 @@ T.tripRow = function (t, events) {
     t.etaS, t.p90S, t.method, t.n, t.yandexMin, ya,
     dur != null && t.etaS != null ? t.etaS - dur : null, dur != null && ya != null ? ya - dur : null,
     t.endReason, t.valid !== false, T.isPeak(t.startMs), Math.round(t.distanceM || 0), t.pointCount || 0, t.intervalS, t.timeSource || 'device',
-    t.startLat, t.startLon, t.endLat, t.endLon, t.destLat, t.destLon, events.map(e => e.type).join(';'), Math.round(t.gapS || 0), 'web');
+    t.startLat, t.startLon, t.endLat, t.endLon, t.destLat, t.destLon, events.map(e => e.type).join(';'), Math.round(t.gapS || 0), 'web',
+    t.yandexSource || (t.yandexMin != null ? 'manual' : null), t.dayType || null, t.weather ? t.weather.cls : null, t.model ? t.model.rawS : null);
 };
 T.POINTS_HEADER = 'trip_uid,t_gps_iso,t_gps_ms,t_device_ms,lat,lon,accuracy_m,speed_mps,bearing_deg,altitude_m\n';
 T.EVENTS_HEADER = 'trip_uid,t_iso,t_ms,type,lat,lon\n';
@@ -202,6 +203,7 @@ T.tripJson = function (t, events) {
     duration_s: T.durationS(t), our_eta_s: t.etaS ?? null, our_p90_s: t.p90S ?? null, our_method: t.method ?? null, yandex_eta_min: t.yandexMin ?? null,
     end_reason: t.endReason ?? null, valid: t.valid !== false, peak: T.isPeak(t.startMs), distance_m: Math.round(t.distanceM || 0), point_count: t.pointCount || 0,
     time_source: t.timeSource || 'device', gap_s: Math.round(t.gapS || 0), platform: 'web', dest: [t.destLat, t.destLon],
+    yandex_source: t.yandexSource || (t.yandexMin != null ? 'manual' : null), day_type: t.dayType || null, weather: t.weather || null, map_s: t.model ? t.model.rawS : null, conditions: t.model ? t.model.cond : [],
     events: events.map(e => ({ t: T.iso(e.t), type: e.type, lat: e.lat ?? null, lon: e.lon ?? null }))
   };
 };
@@ -209,7 +211,9 @@ T.readme = (carId, ms) => `Выгрузка веб-версии «Тест пр�
 Машина: ${carId}
 Выгружено: ${T.iso(ms)} (UTC)
 
-Формат тот же, что у Android-версии, плюс две колонки в trips.csv: gap_s и platform.
+Формат тот же, что у Android-версии, плюс колонки в trips.csv: gap_s, platform, yandex_source (api — время Яндекса
+подставлено само, manual — вписано), day_type (school, work, weekend, holiday), weather (dry, rain, snow), map_s
+(время по карте со скоростями своих поездок на старте).
 Все времена в UTC (ISO-8601) и в миллисекундах Unix. Веб-версия берёт время из часов телефона
 (time_source = device): браузер не отдаёт время GPS отдельно.
 

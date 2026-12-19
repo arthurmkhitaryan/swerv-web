@@ -1,6 +1,6 @@
 /* Офлайн: файлы приложения и улицы Армении хранятся в кэше телефона. */
-const CACHE = 'traffic-test-v0.5-web-3';
-const FILES = ['./', 'index.html', 'app.css', 'core.js', 'router.js', 'map.js', 'app.js', 'armenia.bin', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const CACHE = 'traffic-test-v0.6-web-1';
+const FILES = ['./', 'index.html', 'app.css', 'core.js', 'router.js', 'learn.js', 'map.js', 'app.js', 'armenia.bin', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
 });
@@ -12,7 +12,7 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   // Поиск адреса и маршрут в интернете не кэшируем.
-  if (/nominatim|project-osrm/.test(url.host)) return;
+  if (/nominatim|project-osrm|open-meteo|routing\.yandex/.test(url.host)) return;
   const fonts = /fonts\.(googleapis|gstatic)\.com$/.test(url.host);
   if (url.origin !== location.origin && !fonts) return;
   // Свои файлы: сначала сеть (чтобы обновления доходили), без сети — кэш. Шрифты: сначала кэш.
