@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const F = T.fmt;
 const app = $('#app');
-const VERSION = '0.6-web';
+const VERSION = '0.6.1-web';
 
 /* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
 const mem = {};
@@ -288,8 +288,10 @@ async function loadRoutes() {
     store.set('radius150', true);
   }
 }
+/** Демо-поездки считаются только в демо-режиме: в настоящем счёте, профиле и обучении их нет. */
+const counted = t => GPS.demo() || !t.demo;
 async function routeHistory(routeId) {
-  const trips = (await DB.all('trips')).filter(t => t.routeId === routeId && t.status === 'done' && t.valid !== false && t.endMs);
+  const trips = (await DB.all('trips')).filter(t => t.routeId === routeId && t.status === 'done' && t.valid !== false && t.endMs && counted(t));
   const ev = await DB.all('events'), stop = new Set(ev.filter(e => e.type === 'stop').map(e => e.tripId));
   return trips.filter(t => !stop.has(t.id)).map(t => ({ startMs: t.startMs, durationS: T.durationS(t) }));
 }
@@ -401,8 +403,8 @@ const PLAN = { list: null, sel: 0, routeId: null, key: null, busy: false };
 /** Скорости своих поездок в то же время суток (час пик или нет): медленные места на карте и в выборе пути. */
 /** Модель участков улиц по всем своим поездкам (learn.js); пересобирается, когда появляются новые поездки. */
 async function learnedModel() {
-  const trips = (await DB.all('trips')).filter(t => t.status === 'done' && t.valid !== false && t.endMs);
-  const key = trips.length + '|' + (trips.length ? Math.max(...trips.map(t => t.endMs)) : 0) + '|' + extraHolidays().join(',');
+  const trips = (await DB.all('trips')).filter(t => t.status === 'done' && t.valid !== false && t.endMs && counted(t));
+  const key = GPS.demo() + '|' + trips.length + '|' + (trips.length ? Math.max(...trips.map(t => t.endMs)) : 0) + '|' + extraHolidays().join(',');
   if (PLAN.model && PLAN.modelKey === key) return PLAN.model;
   const list = [];
   for (const t of trips) list.push({ startMs: t.startMs, durationS: T.durationS(t), destLat: t.destLat, destLon: t.destLon, model: t.model || null, weather: t.weather || null, points: await DB.byTrip('points', t.id) });
@@ -517,7 +519,7 @@ async function screenMain() {
   await loadRoutes();
   let sel = store.get('route', 0);
   if (!ROUTES.some(r => r.id === sel)) sel = ROUTES.length ? ROUTES[0].id : 0;
-  const trips = (await DB.all('trips')).filter(t => t.status === 'done');
+  const trips = (await DB.all('trips')).filter(t => t.status === 'done' && counted(t));
   const counts = {}; for (const t of trips) counts[t.routeId] = (counts[t.routeId] || 0) + 1;
   const sc = T.score(trips.filter(t => t.valid !== false).map(t => ({ factS: T.durationS(t), ourS: t.etaS, ourP90S: t.p90S, yandexS: t.yandexMin != null ? t.yandexMin * 60 : null })));
   const installHint = isIOS && !isStandalone() && !store.get('hideInstall', false);
@@ -561,9 +563,10 @@ async function updateMainEta() {
   const f = GPS.fresh();
   for (const x of ROUTES) { const d = document.querySelector(`[data-dist="${x.id}"]`); if (d && f) { const base = d.dataset.base || d.textContent; d.dataset.base = base; d.textContent = 'финиш ' + distWords(T.dist(f.lat, f.lon, x.lat, x.lon)) + ' по прямой · ' + base; } }
   if (!r) { el.innerHTML = '<p class="muted">Наш прогноз появится, когда выберете маршрут.</p>'; return; }
-  const est = await ourEstimate(r, f, clock.now());
-  if (SCREEN !== 'main' || MAIN.sel !== r.id) return;
   autoYandex(r, f);
+  let est = null;
+  try { est = await ourEstimate(r, f, clock.now()); } catch (e) { est = T.estimate(await routeHistory(r.id), clock.now(), f ? T.dist(f.lat, f.lon, r.lat, r.lon) : NaN); }
+  if (SCREEN !== 'main' || MAIN.sel !== r.id) return;
   if (!est) { el.innerHTML = '<div class="label">Наш прогноз</div><p class="muted">Нужен GPS или хотя бы 3 поездки по маршруту.</p>'; return; }
   const arr = clock.now() + est.etaS * 1000, late = clock.now() + est.p90S * 1000;
   const lo = Math.max(0, est.etaS - (est.p90S - est.etaS)), span = Math.max(1, est.p90S * 1.15);
@@ -577,19 +580,28 @@ ACTIONS.pick = a => { MAIN.sel = Number(a.dataset.id); store.set('route', MAIN.s
 ACTIONS.settings = () => go('settings');
 /** Время Яндекса по API: подставляется в поле, если его не вписали руками; обновляется раз в 2 минуты или при отъезде на 300 м. */
 const YA = { at: 0, min: null, routeId: null, from: null, busy: false, typed: false, key: null };
-async function autoYandex(r, f) {
+async function autoYandex(r, f, force) {
   const key = store.get('yaKey', ''); const box = $('#ya'), note = $('#yanote');
-  if (!key || !f || !box || YA.busy || GPS.demo()) return;
-  if (YA.typed && box.value && box.value !== String(YA.min)) return;
-  if (YA.routeId === r.id && YA.from && Date.now() - YA.at < 120000 && T.dist(YA.from.lat, YA.from.lon, f.lat, f.lon) < 300) return;
-  YA.busy = true;
-  const res = await T.Learn.yandex(key, f.lat, f.lon, r.lat, r.lon);
+  if (!box || !note || YA.busy) return;
+  if (!key) return;
+  if (GPS.demo()) { note.textContent = 'Демо-режим: время Яндекса не спрашиваем. Выключите демо в Настройках, чтобы оно подставлялось само.'; return; }
+  if (!f) { note.textContent = 'Время Яндекса подставится само, как только будет GPS (сейчас ' + (GPS.err || 'ищем спутники') + ').'; return; }
+  if (!force && YA.typed && box.value && box.value !== String(YA.min)) return;
+  if (!force && YA.routeId === r.id && YA.from && Date.now() - YA.at < 120000 && T.dist(YA.from.lat, YA.from.lon, f.lat, f.lon) < 300) return;
+  YA.busy = true; note.textContent = 'Спрашиваем время у Яндекса…';
+  const res = await T.Learn.yandex(key, f.lat, f.lon, r.lat, r.lon, store.get('yaApi', null));
   YA.busy = false; YA.at = Date.now(); YA.routeId = r.id; YA.from = { lat: f.lat, lon: f.lon };
   if (SCREEN !== 'main' || MAIN.sel !== r.id) return;
-  if (res.min != null) { YA.min = res.min; if (!YA.typed || !box.value || box.value === String(YA.min)) { box.value = res.min; YA.typed = false; }
-    if (note) note.textContent = 'Время Яндекса подставлено само в ' + F.clock(Date.now()) + (res.traffic === 'realtime' ? ', с пробками сейчас' : '') + '. Его можно исправить вручную.'; }
-  else if (note) note.textContent = 'Время Яндекса не подставилось: ' + res.error + '. Впишите его вручную из Навигатора.';
+  const n = $('#yanote'), b = $('#ya'); if (!n || !b) return;
+  if (res.min != null) {
+    store.set('yaApi', res.api); YA.min = res.min;
+    if (force || !YA.typed || !b.value || b.value === String(YA.min)) { b.value = res.min; YA.typed = false; }
+    n.innerHTML = 'Время Яндекса подставлено само в ' + F.clock(Date.now()) + (res.traffic === 'realtime' ? ', с пробками сейчас' : '') + '. Его можно исправить вручную. <button class="link" data-act="yanow" style="padding:0;min-height:0">Обновить</button>';
+  } else {
+    n.innerHTML = '<span style="color:var(--bad)">Время Яндекса не подставилось: ' + esc(res.error) + '.</span> Впишите его вручную из Навигатора. <button class="link" data-act="yanow" style="padding:0;min-height:0">Спросить ещё раз</button>';
+  }
 }
+ACTIONS.yanow = () => { const r = ROUTES.find(x => x.id === MAIN.sel); if (r) autoYandex(r, GPS.fresh(), true); };
 ACTIONS.history = () => go('history');
 ACTIONS.addroute = () => go('route-new');
 ACTIONS.editroute = () => MAIN.sel && go('route-' + MAIN.sel);
@@ -836,7 +848,8 @@ ACTIONS.done = () => go('main');
 const HIST = { filter: 0 };
 async function screenHistory() {
   const trips = (await DB.all('trips')).sort((a, b) => b.startMs - a.startMs);
-  const done = trips.filter(t => t.status === 'done' && t.valid !== false);
+  const done = trips.filter(t => t.status === 'done' && t.valid !== false && counted(t));
+  const demoN = GPS.demo() ? 0 : trips.filter(t => t.demo).length;
   const rows = done.map(t => ({ startMs: t.startMs, factS: T.durationS(t), ourS: t.etaS, ourP90S: t.p90S, yandexS: t.yandexMin != null ? t.yandexMin * 60 : null }));
   const all = T.score(rows), peak = T.score(rows.filter(r => T.isPeak(r.startMs))), off = T.score(rows.filter(r => !T.isPeak(r.startMs)));
   const n = all ? all.n : 0;
@@ -851,7 +864,7 @@ async function screenHistory() {
       <div><span>Вне пика</span><span>${off ? 'наш ' + F.dec1(off.maeOur) + ' · Яндекс ' + F.dec1(off.maeYa) + ' мин (' + off.n + ')' : 'поездок нет'}</span></div>
     </div>` : `<p class="muted">Нужны завершённые поездки, где есть и наш прогноз, и время Яндекса. Записано поездок: ${trips.length}.</p>`}
   <div class="prog" aria-hidden="true"><i style="width:${Math.min(100, n / 3)}%"></i></div>
-  <p class="small muted">Правило победы из документа: наша ошибка ниже на 10% и больше, в пик и вне пика, на 300 поездках. Сейчас ${n} из 300.</p></div>
+  <p class="small muted">Правило победы из документа: наша ошибка ниже на 10% и больше, в пик и вне пика, на 300 поездках. Сейчас ${n} из 300.${demoN ? ' Демо-поездки (' + demoN + ') в счёт и в обучение не идут; убрать их можно в Настройках.' : ''}</p></div>
   <div class="sec"><div class="label">Карта пробок по нашим поездкам</div>
   <div class="seg" role="group" aria-label="Какие поездки"><button data-act="jf" data-f="0" aria-pressed="${HIST.filter === 0}">Всё время</button><button data-act="jf" data-f="1" aria-pressed="${HIST.filter === 1}">Час пик</button><button data-act="jf" data-f="2" aria-pressed="${HIST.filter === 2}">Вне пика</button></div>
   <div class="map" id="hmap" style="height:340px"></div>
@@ -939,7 +952,8 @@ function screenSettings() {
   <div class="sec"><div class="label">Оформление</div><div class="seg" role="group" aria-label="Тема">${[['auto', 'Как в iPhone'], ['dark', 'Тёмная'], ['light', 'Светлая']].map(([k, n]) => `<button data-act="th" data-v="${k}" aria-pressed="${k === th}">${n}</button>`).join('')}</div></div>
   <div class="sec"><div class="label">Время Яндекса само</div>
   <div class="field"><label for="yakey">Ключ Яндекс Router API</label><input id="yakey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ключ из кабинета разработчика Яндекса" value="${esc(store.get('yaKey', ''))}"></div>
-  <p class="small muted">С ключом время Яндекса на старте подставляется само, с текущими пробками. Ключ хранится только на этом телефоне и в выгрузку не попадает. Получить его: developer.tech.yandex.ru, сервис «Router API».</p></div>
+  <button class="btn" data-act="yatest">Проверить ключ</button><p class="small" id="yatest"></p>
+  <p class="small muted">С ключом время Яндекса на старте подставляется само, с текущими пробками. Подходит ключ Distance Matrix API или Router API из кабинета разработчика Яндекса (developer.tech.yandex.ru). Ключ хранится только на этом телефоне и в выгрузку не попадает.</p></div>
   <div class="sec"><div class="label">Факторы прогноза</div><div id="factors"><p class="small muted">Считаем по поездкам…</p></div>
   <div class="field"><label for="hol">Дополнительные нерабочие дни</label><input id="hol" placeholder="например: 2027-04-26, 2027-05-10" value="${esc(extraHolidays().join(', '))}"></div>
   <p class="small muted">Когда правительство переносит рабочий день или объявляет выходной, впишите дату. Праздники по закону уже в списке.</p></div>
@@ -957,6 +971,16 @@ function screenSettings() {
   showFactors();
   $('#demo').onchange = e => { store.set('demo', e.target.checked); GPS.restart(); toast(e.target.checked ? 'Демо-GPS включён: вы на площади Республики' : 'Демо выключено, работает настоящий GPS'); };
 }
+/** Проверка ключа: маршрут от вас (или от площади Республики) до Каскада. */
+ACTIONS.yatest = async () => {
+  const k = ($('#yakey').value || '').trim(), out = $('#yatest'); store.set('yaKey', k);
+  if (!k) { out.textContent = 'Сначала впишите ключ.'; return; }
+  const f = GPS.fresh(), from = f && !GPS.demo() ? f : { lat: 40.17765, lon: 44.51255 };
+  out.textContent = 'Спрашиваем Яндекс…';
+  const r = await T.Learn.yandex(k, from.lat, from.lon, 40.19111, 44.51556, null);
+  if (r.min != null) { store.set('yaApi', r.api); out.innerHTML = '<span style="color:var(--free)">Работает: ' + (r.api === 'matrix' ? 'Distance Matrix API' : 'Router API') + ', до Каскада ' + r.min + ' мин' + (r.traffic === 'realtime' ? ' с пробками' : '') + '.</span>'; }
+  else out.innerHTML = '<span style="color:var(--bad)">Не работает: ' + esc(r.error) + '.</span>';
+};
 /** Что прогноз знает о Ереване: стартовый список и то, чему научился по поездкам. */
 async function showFactors() {
   const el = $('#factors'); if (!el) return;

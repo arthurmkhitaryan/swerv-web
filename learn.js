@@ -74,10 +74,19 @@ L.weather = async (lat, lon, ms = 5000) => {
   catch (e) { return null; } finally { clearTimeout(tm); }
 };
 
-/* ---------- время Яндекса (Router API, ключ в настройках) ---------- */
-L.yandexUrl = (key, fLat, fLon, tLat, tLon) => `https://api.routing.yandex.net/v2/route?apikey=${encodeURIComponent(key)}&waypoints=${fLat.toFixed(6)},${fLon.toFixed(6)}|${tLat.toFixed(6)},${tLon.toFixed(6)}&mode=driving`;
-/** Ответ Router API → секунды (сумма шагов маршрута с ожиданием) и тип пробок; null, если маршрута нет. */
+/* ---------- время Яндекса (Distance Matrix API или Router API, ключ в настройках) ---------- */
+/** Ключ выдаётся на один сервис Яндекса: Distance Matrix API или Router API. Пробуем оба, рабочий запоминаем. */
+L.YA_APIS = ['matrix', 'route'];
+L.yandexUrl = (key, fLat, fLon, tLat, tLon, api = 'route') => api === 'matrix'
+  ? `https://api.routing.yandex.net/v2/distancematrix?origins=${fLat.toFixed(6)},${fLon.toFixed(6)}&destinations=${tLat.toFixed(6)},${tLon.toFixed(6)}&mode=driving&apikey=${encodeURIComponent(key)}`
+  : `https://api.routing.yandex.net/v2/route?apikey=${encodeURIComponent(key)}&waypoints=${fLat.toFixed(6)},${fLon.toFixed(6)}|${tLat.toFixed(6)},${tLon.toFixed(6)}&mode=driving`;
+/** Ответ Router API или Distance Matrix API → {secs, meters, traffic}; null, если маршрута нет. */
 L.parseYandex = js => {
+  if (js && js.rows) {
+    const el = js.rows[0] && js.rows[0].elements && js.rows[0].elements[0];
+    if (!el || el.status !== 'OK' || !el.duration) return null;
+    return { secs: el.duration.value, meters: el.distance ? el.distance.value : null, traffic: js.traffic_type || null };
+  }
   const route = js && (js.route || (js.routes && js.routes[0])); if (!route || !route.legs) return null;
   let s = 0, m = 0, ok = false;
   for (const leg of route.legs) {
@@ -86,18 +95,34 @@ L.parseYandex = js => {
   }
   return ok ? { secs: s, meters: m, traffic: js.traffic_type || null } : null;
 };
-/** {min, secs, traffic} или {error: текст}. */
-L.yandex = async (key, fLat, fLon, tLat, tLon, ms = 6000) => {
+/** Текст ошибки из ответа Яндекса, если он его прислал. */
+const yaErrText = js => { try { const e = js && (js.errors || js.error); return Array.isArray(e) ? e.join('; ') : e ? String(e.message || e) : ''; } catch (x) { return ''; } };
+async function yaOnce(key, fLat, fLon, tLat, tLon, api, ms) {
   const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), ms);
   try {
-    const r = await fetch(L.yandexUrl(key, fLat, fLon, tLat, tLon), { signal: ctl.signal });
-    if (r.status === 401 || r.status === 403) return { error: 'Яндекс не принял ключ' };
-    if (r.status === 429) return { error: 'лимит запросов Яндекса на сегодня исчерпан' };
-    if (!r.ok) return { error: 'Яндекс ответил ошибкой ' + r.status };
-    const v = L.parseYandex(await r.json());
-    return v ? { min: Math.max(1, Math.round(v.secs / 60)), secs: v.secs, traffic: v.traffic } : { error: 'Яндекс не построил маршрут' };
-  } catch (e) { return { error: e.name === 'AbortError' ? 'Яндекс не ответил за 6 секунд' : 'нет связи с Яндексом' }; }
-  finally { clearTimeout(tm); }
+    const r = await fetch(L.yandexUrl(key, fLat, fLon, tLat, tLon, api), { signal: ctl.signal });
+    let js = null; try { js = await r.json(); } catch (e) { }
+    if (r.status === 401 || r.status === 403) return { status: r.status, error: 'Яндекс не принял ключ (' + r.status + (yaErrText(js) ? ': ' + yaErrText(js) : '') + ')' };
+    if (r.status === 429) return { status: 429, error: 'лимит запросов Яндекса исчерпан' + (yaErrText(js) ? ' (' + yaErrText(js) + ')' : '') };
+    if (!r.ok) return { status: r.status, error: 'Яндекс ответил ошибкой ' + r.status + (yaErrText(js) ? ': ' + yaErrText(js) : '') };
+    const v = L.parseYandex(js);
+    return v ? { min: Math.max(1, Math.round(v.secs / 60)), secs: v.secs, traffic: v.traffic, api } : { status: 200, error: 'Яндекс не построил маршрут между этими точками' };
+  } catch (e) {
+    return { status: 0, error: e.name === 'AbortError' ? 'Яндекс не ответил за ' + Math.round(ms / 1000) + ' секунд'
+      : 'запрос не дошёл до Яндекса: нет интернета, или браузер не пустил запрос к Яндексу с этого сайта (CORS)' };
+  } finally { clearTimeout(tm); }
+}
+/** {min, secs, traffic, api} или {error}. prefer — сервис, который сработал в прошлый раз. */
+L.yandex = async (key, fLat, fLon, tLat, tLon, prefer, ms = 8000) => {
+  const order = prefer ? [prefer, ...L.YA_APIS.filter(x => x !== prefer)] : L.YA_APIS;
+  let first = null;
+  for (const api of order) {
+    const r = await yaOnce(key, fLat, fLon, tLat, tLon, api, ms);
+    if (r.min != null) return r;
+    if (!first) first = r;
+    if (r.status !== 401 && r.status !== 403) return r; // ключ подошёл к сервису, ошибка другая — второй не спрашиваем
+  }
+  return { error: first.error + '. Проверьте, что ключ выдан для Distance Matrix API или Router API, прошло 15 минут после выдачи и в ограничениях ключа разрешён этот сайт' };
 };
 
 /* ---------- участки улиц: модель скоростей ---------- */
@@ -221,7 +246,7 @@ L.estimate = function (m, variant, learnedShare, ms, weather, extra) {
     f *= x.f;
   }
   const eta = Math.round(variant.secs * f), p90 = Math.round(eta * m.spread);
-  const parts = ['участки улиц: ' + Math.round(learnedShare * 100) + '% пути по своим поездкам'];
+  const parts = [learnedShare >= 0.01 ? 'участки улиц: ' + Math.round(learnedShare * 100) + '% пути по своим поездкам' : 'время по карте: своих поездок на этом пути ещё нет'];
   if (m.nFit >= 3) parts.push('поправка ×' + m.k.toFixed(2) + ' по ' + m.nFit + ' поездкам');
   if (cond.length) parts.push(cond.map(c => L.COND_LABEL[c]).join(', '));
   return { etaS: eta, p90S: p90, method: parts.join(' · '), n: m.nFit, rawS: Math.round(variant.secs), cond };
