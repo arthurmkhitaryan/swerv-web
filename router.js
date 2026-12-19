@@ -18,8 +18,9 @@ const CELL_LAT = 0.0006, CELL_LON = 0.0008;
 
 R.LABELS = { fast: 'Быстрый', short: 'Короткий', fastshort: 'Быстрый и короткий', alt: 'Другой путь' };
 
+/** Курс в градусах; точки в целых (широта × 1e5), поэтому косинус берём от широты / 1e5. */
 function bearing(la1, lo1, la2, lo2) {
-  const dy = la2 - la1, dx = (lo2 - lo1) * Math.cos(la1 * Math.PI / 180);
+  const dy = la2 - la1, dx = (lo2 - lo1) * Math.cos(la1 / 1e5 * Math.PI / 180);
   return Math.atan2(dx, dy) * 180 / Math.PI;
 }
 
