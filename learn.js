@@ -96,7 +96,7 @@ L.parseYandex = js => {
   return ok ? { secs: s, meters: m, traffic: js.traffic_type || null } : null;
 };
 /** Текст ошибки из ответа Яндекса, если он его прислал. */
-const yaErrText = js => { try { const e = js && (js.errors || js.error); return Array.isArray(e) ? e.join('; ') : e ? String(e.message || e) : ''; } catch (x) { return ''; } };
+const yaErrText = js => { try { const e = js && (js.errors || js.error); return (Array.isArray(e) ? e.join('; ') : e ? String(e.message || e) : '').replace(/[.\s]+$/, ''); } catch (x) { return ''; } };
 async function yaOnce(key, fLat, fLon, tLat, tLon, api, ms) {
   const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), ms);
   try {

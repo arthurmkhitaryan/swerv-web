@@ -951,7 +951,7 @@ function screenSettings() {
   <p class="small muted">Раз в секунду точнее всего для пробок. iPhone сам решает, как часто отдавать точки браузеру, обычно около раза в секунду в движении.</p></div>
   <div class="sec"><div class="label">Оформление</div><div class="seg" role="group" aria-label="Тема">${[['auto', 'Как в iPhone'], ['dark', 'Тёмная'], ['light', 'Светлая']].map(([k, n]) => `<button data-act="th" data-v="${k}" aria-pressed="${k === th}">${n}</button>`).join('')}</div></div>
   <div class="sec"><div class="label">Время Яндекса само</div>
-  <div class="field"><label for="yakey">Ключ Яндекс Router API</label><input id="yakey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ключ из кабинета разработчика Яндекса" value="${esc(store.get('yaKey', ''))}"></div>
+  <div class="field"><label for="yakey">Ключ Яндекса</label><input id="yakey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ключ из кабинета разработчика Яндекса" value="${esc(store.get('yaKey', ''))}"></div>
   <button class="btn" data-act="yatest">Проверить ключ</button><p class="small" id="yatest"></p>
   <p class="small muted">С ключом время Яндекса на старте подставляется само, с текущими пробками. Подходит ключ Distance Matrix API или Router API из кабинета разработчика Яндекса (developer.tech.yandex.ru). Ключ хранится только на этом телефоне и в выгрузку не попадает.</p></div>
   <div class="sec"><div class="label">Факторы прогноза</div><div id="factors"><p class="small muted">Считаем по поездкам…</p></div>
