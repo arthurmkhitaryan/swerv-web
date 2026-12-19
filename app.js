@@ -71,7 +71,7 @@ function G_loadCity() {
     s.onerror = () => { window.CITY_ERR = true; };
     document.head.appendChild(s);
   };
-  fetch('yerevan.bin').then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+  fetch('armenia.bin').then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
     .then(b => { if (b.byteLength < 1000) throw new Error('short'); done(b); })
     .catch(fallback);
 }
@@ -167,7 +167,7 @@ const REC = {
   begin(t) {
     this.trip = t;
     const route = ROUTES.find(r => r.id === t.routeId);
-    this.live = { radius: route ? route.radius : 60, prevLat: NaN, prevLon: NaN, lastFix: null, distToDest: NaN, initialDist: t.startLat != null ? T.dist(t.startLat, t.startLon, t.destLat, t.destLon) : NaN, remainingS: t.etaS, arriveStreak: 0, arrive: null, lastEta: 0, lastSaved: 0 };
+    this.live = { radius: route ? route.radius : 150, still: null, prevLat: NaN, prevLon: NaN, lastFix: null, distToDest: NaN, initialDist: t.startLat != null ? T.dist(t.startLat, t.startLon, t.destLat, t.destLon) : NaN, remainingS: t.etaS, arriveStreak: 0, arrive: null, lastEta: 0, lastSaved: 0 };
     GPS.subs.add(this.onFix);
     clearInterval(this.timer); this.timer = setInterval(() => this.tick(), 1000);
     wakeLock(true);
@@ -208,6 +208,12 @@ const REC = {
     // Автостоп: три точки подряд внутри радиуса финиша, не раньше чем через минуту и после реального движения.
     const el = (f.t - t.startMs) / 1000, ok = f.acc == null || f.acc <= 50, moved = t.distanceM >= 300 || l.initialDist > l.radius * 3;
     if (ok && dd <= l.radius && el >= 60 && moved) { if (!l.arriveStreak) l.arrive = f; l.arriveStreak++; } else l.arriveStreak = 0;
+    // Припарковались рядом, но не в радиусе (двор, парковка за углом): стоим 3 минуты в пределах 30 м
+    // не дальше max(300 м, 2 радиуса) от финиша — тоже финиш, временем остановки.
+    if (ok && el >= 60 && moved && dd <= Math.max(300, l.radius * 2)) {
+      if (!l.still || T.dist(l.still.lat, l.still.lon, f.lat, f.lon) > 30) l.still = f;
+      else if (f.t - l.still.t >= 180000 && l.arriveStreak < 3) { l.arrive = l.still; l.arriveStreak = 3; }
+    } else l.still = null;
     if (R.buf.length >= 5) R.flush();
     if (l.arriveStreak >= 3) R.finish('arrived');
     else if (SCREEN === 'trip') updateTrip();
@@ -271,7 +277,14 @@ let WAKE = false;
 
 /* ---------- данные для экранов ---------- */
 let ROUTES = [];
-async function loadRoutes() { ROUTES = (await DB.all('routes')).sort((a, b) => a.id - b.id); }
+async function loadRoutes() {
+  ROUTES = (await DB.all('routes')).sort((a, b) => a.id - b.id);
+  // 0.5: радиус финиша по умолчанию 150 м вместо 60 (финиш у парковки бывал в 90–110 м). Старое значение 60 поднимаем один раз.
+  if (!store.get('radius150', false)) {
+    for (const r of ROUTES) if (r.radius === 60) { r.radius = 150; await DB.put('routes', r); }
+    store.set('radius150', true);
+  }
+}
 async function routeHistory(routeId) {
   const trips = (await DB.all('trips')).filter(t => t.routeId === routeId && t.status === 'done' && t.valid !== false && t.endMs);
   const ev = await DB.all('events'), stop = new Set(ev.filter(e => e.type === 'stop').map(e => e.tripId));
@@ -393,7 +406,7 @@ async function speedGrid() {
   return PLAN.grid;
 }
 async function routeVariants(a, b, c, d) {
-  // Улицы Еревана грузятся отдельно: дождёмся их, иначе первый расчёт уйдёт в OSRM.
+  // Улицы Армении грузятся отдельно: дождёмся их, иначе первый расчёт уйдёт в OSRM.
   if (!window.CITY && !window.CITY_ERR && T.cityCovers(a, b) && T.cityCovers(c, d)) { try { await waitCity(); } catch (e) { } }
   if (window.CITY && T.cityCovers(a, b) && T.cityCovers(c, d)) {
     const rt = T.Router.build(window.CITY), grid = await speedGrid();
@@ -401,7 +414,7 @@ async function routeVariants(a, b, c, d) {
     const list = T.Router.variants(window.CITY, a, b, c, d);
     if (list && list.length) { const v = T.Router.vias(window.CITY, list); list.forEach((x, i) => { x.via = v[i]; }); return list; }
   }
-  // Вне Еревана встроенных улиц нет: онлайн-маршрутизатор OSRM с альтернативами.
+  // Вне Армении (или далеко от дорог) встроенных улиц нет: онлайн-маршрутизатор OSRM с альтернативами.
   try {
     const ctl = new AbortController(); setTimeout(() => ctl.abort(), 7000);
     const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${b},${a};${d},${c}?overview=full&geometries=geojson&alternatives=3`, { signal: ctl.signal });
@@ -426,7 +439,7 @@ function drawPlans(fit) {
   const m = PLAN.map, box = PLAN.box, list = PLAN.list; if (!m || !box || !box.isConnected) return;
   if (!list) {
     m.routes = []; box.innerHTML = '';
-    if (PLAN.note) PLAN.note.textContent = 'Дорогу не построили: старт или финиш вне Еревана, а интернета нет.';
+    if (PLAN.note) PLAN.note.textContent = 'Дорогу не построили: старт или финиш вне Армении или далеко от дорог, а интернета нет.';
     m.draw(); return;
   }
   const an = T.Router.anchors(list);
@@ -434,7 +447,7 @@ function drawPlans(fit) {
   m.markers = [{ kind: 'start', lat: PLAN.from.lat, lon: PLAN.from.lon }, { kind: 'finish', lat: PLAN.to[0], lon: PLAN.to[1] }];
   if (fit) m.fit(list.flatMap(v => v.line), 34); else m.draw();
   const fast = Math.min(...list.map(v => v.secs));
-  box.innerHTML = list.map((v, i) => `<button class="row" role="radio" aria-checked="${i === PLAN.sel}" data-act="plan" data-i="${i}"><span class="radio"></span><span class="grow"><span class="t1">${esc(v.label)} · <span class="num">${F.minutes(v.secs)}</span></span><span class="t2 num">${F.km(v.meters)}${v.via ? ' · через ' + esc(v.via) : ''}${v.secs - fast >= 60 ? ' · +' + Math.round((v.secs - fast) / 60) + ' мин' : ''}</span></span></button>`).join('');
+  box.innerHTML = list.map((v, i) => `<button class="row" role="radio" aria-checked="${i === PLAN.sel}" data-act="plan" data-i="${i}"><span class="radio"></span><span class="grow"><span class="t1">${esc(v.label)} · <span class="num">${F.minutes(v.secs)}</span></span><span class="t2 num">${F.km(v.meters)}${v.via ? ' · через ' + esc(v.via.replace(/^трасса /, 'трассу ')) : ''}${v.secs - fast >= 60 ? ' · +' + Math.round((v.secs - fast) / 60) + ' мин' : ''}</span></span></button>`).join('');
   const sel = list[PLAN.sel], jams = sel.levels && sel.levels.some(x => x > 0);
   if (PLAN.note) PLAN.note.textContent = (sel.online ? 'Посчитано онлайн-маршрутизатором OSRM, без пробок.'
     : 'Время по карте: скорость улиц, повороты, светофоры' + (jams ? ' и медленные места по вашим поездкам в это время суток (цветом на линии).' : '. С вашими поездками добавятся медленные места.'))
@@ -537,7 +550,7 @@ ACTIONS.start = async () => {
 ACTIONS.exchange = () => {
   sheet(`<h2>Обмен маршрутами</h2><p class="muted">Чтобы на всех машинах были одинаковые маршруты. Формат тот же, что в Android-версии: «название;широта;долгота;радиус».</p>
   <button class="btn ink" data-x="copy">Скопировать мои маршруты</button>
-  <div class="field"><label for="imp">Или вставьте сюда текст с маршрутами</label><textarea id="imp" placeholder="Площадь Республики → Каскад;40.1912;44.5154;60"></textarea></div>
+  <div class="field"><label for="imp">Или вставьте сюда текст с маршрутами</label><textarea id="imp" placeholder="Площадь Республики → Каскад;40.1912;44.5154;150"></textarea></div>
   <button class="btn" data-x="add">Добавить из текста</button>`, (s, close) => {
     s.querySelector('[data-x=copy]').onclick = async () => {
       if (!ROUTES.length) { toast('Маршрутов пока нет'); return; }
@@ -549,7 +562,7 @@ ACTIONS.exchange = () => {
       const have = new Set(ROUTES.map(r => r.name.toLowerCase())); let added = 0;
       for (const line of s.querySelector('#imp').value.split(/\r?\n/)) {
         const p = line.split(';'); if (p.length < 3) continue;
-        const name = p[0].trim(), lat = parseFloat(p[1]), lon = parseFloat(p[2]), rad = parseInt(p[3]) || 60;
+        const name = p[0].trim(), lat = parseFloat(p[1]), lon = parseFloat(p[2]), rad0 = parseInt(p[3]) || 150, rad = rad0 === 60 ? 150 : rad0;
         if (!name || !isFinite(lat) || !isFinite(lon) || have.has(name.toLowerCase())) continue;
         await DB.put('routes', { name, lat, lon, radius: rad }); have.add(name.toLowerCase()); added++;
       }
@@ -577,8 +590,8 @@ async function screenRoute(id) {
     <p class="small muted" id="roadtxt"></p>
     <div class="rows" id="roadplans" role="radiogroup" aria-label="Вариант дороги"></div>
   </div>
-  <div class="field"><label for="rr">Радиус финиша, м</label><input id="rr" inputmode="numeric" value="${r ? r.radius : 60}"></div>
-  <p class="small muted">Поездка закончится сама, когда машина 3 раза подряд окажется ближе этого расстояния к финишу.</p>
+  <div class="field"><label for="rr">Радиус финиша, м</label><input id="rr" inputmode="numeric" value="${r ? r.radius : 150}"></div>
+  <p class="small muted">Поездка закончится сама, когда машина 3 раза подряд окажется ближе этого расстояния к финишу или простоит 3 минуты рядом с ним (до двух радиусов, не меньше 300 м).</p>
   <button class="go" data-act="saveroute"><span>Сохранить</span>${ICON.arrow}</button>
   ${r ? '<button class="btn danger" data-act="delroute">Удалить маршрут</button>' : ''}`;
   ROUTE_ED.id = id;
@@ -588,7 +601,7 @@ async function screenRoute(id) {
     const p = T.parseLatLon($('#rc').value);
     map.markers = [];
     const f = GPS.fresh(); if (f) map.markers.push({ kind: 'me', lat: f.lat, lon: f.lon });
-    if (p) { map.markers.push({ kind: 'finish', lat: p[0], lon: p[1], radius: parseInt($('#rr').value) || 60 }); if (center) map.setCenter(p[0], p[1], 16); }
+    if (p) { map.markers.push({ kind: 'finish', lat: p[0], lon: p[1], radius: parseInt($('#rr').value) || 150 }); if (center) map.setCenter(p[0], p[1], 16); }
     map.draw();
   };
   ROUTE_ED.refresh = refresh;
@@ -597,20 +610,24 @@ async function screenRoute(id) {
   $('#q').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); ACTIONS.search(); } };
   if (r) refresh(true); else { const f = GPS.fresh(); if (f && T.cityCovers(f.lat, f.lon)) map.setCenter(f.lat, f.lon, 15.5); refresh(false); }
 }
+/** Откуда считать «ближе»: GPS, иначе центр Еревана. */
+function searchCenter() { const f = GPS.fresh(); return f && T.cityCovers(f.lat, f.lon) ? { lat: f.lat, lon: f.lon, gps: true } : { lat: 40.1792, lon: 44.5133, gps: false }; }
 ACTIONS.search = async () => {
   const q = $('#q').value.trim(); if (!q) { toast('Введите адрес'); return; }
   const box = $('#res'); box.innerHTML = '<p class="small muted">Ищем…</p>';
   let list = [], online = false;
   try {
-    const query = /ереван|yerevan|երևան/i.test(q) ? q : q + ', Ереван';
+    // Вся Армения; ближе к вам (или к Еревану, если GPS нет) — выше в списке.
+    const me = searchCenter(), box = [me.lon - 0.25, me.lat + 0.18, me.lon + 0.25, me.lat - 0.18].map(x => x.toFixed(3)).join(',');
     const ctl = new AbortController(); setTimeout(() => ctl.abort(), 7000);
-    const res = await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&accept-language=ru&countrycodes=am&viewbox=44.38,40.26,44.66,40.06&bounded=0&q=' + encodeURIComponent(query), { signal: ctl.signal });
+    const res = await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&accept-language=ru&countrycodes=am&viewbox=' + box + '&bounded=0&q=' + encodeURIComponent(q), { signal: ctl.signal });
     const js = await res.json();
-    list = js.map(x => ({ name: x.name || x.display_name.split(',')[0], sub: x.display_name.split(',').slice(1, 4).join(',').trim(), lat: +x.lat, lon: +x.lon }));
+    list = js.map(x => { const parts = x.display_name.split(',').map(z => z.trim()).filter(z => z && z !== 'Армения' && !/^\d{4}$/.test(z));
+      return { name: x.name || parts[0], sub: parts.slice(1, 4).join(', ') + ' · ' + distWords(T.dist(me.lat, me.lon, +x.lat, +x.lon)) + (me.gps ? ' от вас' : ' от центра Еревана'), lat: +x.lat, lon: +x.lon }; });
     online = true;
   } catch (e) { }
-  if (!list.length && window.CITY) list = T.searchStreets(window.CITY, q);
-  if (!list.length) { box.innerHTML = `<p class="small" style="color:var(--bad)">${online ? 'Ничего не нашли, попробуйте иначе' : 'Без интернета ищутся только названия улиц. Попробуйте «Абовяна» или нажмите на карте.'}</p>`; return; }
+  if (!list.length && window.CITY) { const me = searchCenter(); list = T.searchStreets(window.CITY, q, me.lat, me.lon).map(r => Object.assign(r, { sub: r.sub + ' · ' + distWords(r.km * 1000) + (me.gps ? ' от вас' : ' от центра Еревана') })); }
+  if (!list.length) { box.innerHTML = `<p class="small" style="color:var(--bad)">${online ? 'Ничего не нашли, попробуйте иначе' : 'Без интернета ищутся только названия улиц и трасс Армении. Попробуйте «Абовяна» или нажмите на карте.'}</p>`; return; }
   box.innerHTML = list.map((p, i) => `<button class="row" data-act="place" data-i="${i}"><span class="grow"><span class="t1">${esc(p.name)}</span><span class="t2">${esc(p.sub)}</span></span>${ICON.chev}</button>`).join('');
   ROUTE_ED.places = list;
 };
@@ -707,7 +724,7 @@ async function screenSummary(id) {
   const our = t.etaS, ya = t.yandexMin != null ? t.yandexMin * 60 : null;
   const pts = await DB.byTrip('points', id), events = (await DB.byTrip('events', id)).sort((a, b) => a.t - b.t);
   const route = (await DB.all('routes')).find(r => r.id === t.routeId);
-  const tr = T.buildTrack(pts, t.destLat, t.destLon, route ? route.radius : 60);
+  const tr = T.buildTrack(pts, t.destLat, t.destLon, route ? route.radius : 150);
   const mx = Math.max(fact, our || 0, ya || 0) * 1.08;
   const bar = (name, v, color, sub) => `<div class="it"><span class="nm">${name}</span><span class="bar"><i style="width:${v != null ? v / mx * 100 : 0}%;background:${color}"></i></span>${sub ? `<span class="sub num">${sub}</span>` : ''}</div>`;
   let verdict = '';
@@ -806,7 +823,7 @@ async function renderJams() {
   m.tracks = []; m.markers = []; let jams = 0, jamS = 0; const all = [];
   for (const t of list) {
     const r = routes.find(x => x.id === t.routeId);
-    const tr = T.buildTrack(await DB.byTrip('points', t.id), t.destLat, t.destLon, r ? r.radius : 60);
+    const tr = T.buildTrack(await DB.byTrip('points', t.id), t.destLat, t.destLon, r ? r.radius : 150);
     if (tr.line.length >= 4) { m.tracks.push(tr); all.push(...tr.line); }
     for (const j of tr.jams) { m.markers.push({ kind: 'jam', lat: j.lat, lon: j.lon, text: '!' }); jams++; jamS += j.durS; }
   }
@@ -901,7 +918,7 @@ async function makeSample() {
   let count = 0; const now = Date.now(); let rng = 7;
   const rnd = () => { rng = (rng * 16807) % 2147483647; return rng / 2147483647; };
   for (const s of SR) {
-    const rid = await DB.put('routes', { name: s.name, lat: s.to[0], lon: s.to[1], radius: 60, demo: true });
+    const rid = await DB.put('routes', { name: s.name, lat: s.to[0], lon: s.to[1], radius: 150, demo: true });
     const road = T.Router.route(window.CITY, s.from[0], s.from[1], s.to[0], s.to[1]); if (!road) continue;
     const line = road.line, cum = cumLen(line), total = cum[cum.length - 1];
     const hist = [];

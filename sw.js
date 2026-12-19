@@ -1,6 +1,6 @@
-/* Офлайн: файлы приложения и улицы Еревана хранятся в кэше телефона. */
-const CACHE = 'traffic-test-v0.5-web-2';
-const FILES = ['./', 'index.html', 'app.css', 'core.js', 'router.js', 'map.js', 'app.js', 'yerevan.bin', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+/* Офлайн: файлы приложения и улицы Армении хранятся в кэше телефона. */
+const CACHE = 'traffic-test-v0.5-web-3';
+const FILES = ['./', 'index.html', 'app.css', 'core.js', 'router.js', 'map.js', 'app.js', 'armenia.bin', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
 });
@@ -16,7 +16,8 @@ self.addEventListener('fetch', e => {
   const fonts = /fonts\.(googleapis|gstatic)\.com$/.test(url.host);
   if (url.origin !== location.origin && !fonts) return;
   // Свои файлы: сначала сеть (чтобы обновления доходили), без сети — кэш. Шрифты: сначала кэш.
-  if (fonts) {
+  // Улицы (3,4 МБ) и шрифты: сначала кэш, чтобы не качать заново при каждом запуске. Новая версия кэша — новые улицы.
+  if (fonts || url.pathname.endsWith('.bin')) {
     e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(res => { const cp = res.clone(); caches.open(CACHE).then(c => c.put(req, cp)); return res; })));
     return;
   }

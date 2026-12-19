@@ -1,11 +1,11 @@
-/* Карта: улицы Еревана из встроенного файла, без тайлов и без интернета. Рисуется на canvas. */
+/* Карта: улицы и трассы Армении из встроенного файла, без тайлов и без интернета. Рисуется на canvas. */
 (function (G) {
 'use strict';
 const T = G.T;
 const BZ = T.CITY.BASE_Z;
 // Ширина линии в пикселях на зуме 15 для классов: магистраль, главная, вторичная, третичная, жилая, служебная, пешеходная.
 const WIDTH = [8, 7, 6, 5, 3.4, 1.6, 2.2];
-const maxClass = z => z < 12.5 ? 1 : z < 13.5 ? 3 : z < 16.3 ? 4 : z < 17 ? 5 : 6;
+const maxClass = z => z < 9.5 ? 0 : z < 12.5 ? 1 : z < 13.5 ? 3 : z < 16.3 ? 4 : z < 17 ? 5 : 6;
 
 function palette() {
   const s = getComputedStyle(document.documentElement);
@@ -22,7 +22,7 @@ class CityMapView {
     this.el = el; this.opts = opts;
     this.canvas = document.createElement('canvas');
     this.canvas.setAttribute('role', 'img');
-    this.canvas.setAttribute('aria-label', opts.label || 'Карта Еревана');
+    this.canvas.setAttribute('aria-label', opts.label || 'Карта');
     el.appendChild(this.canvas);
     this.zoom = 14.6; this.lat = 40.1792; this.lon = 44.5133;
     this.plan = null; this.track = null; this.markers = []; this.tracks = []; this.routes = []; this.bubbles = [];
@@ -50,7 +50,7 @@ class CityMapView {
   }
   setCenter(lat, lon, z) { this.lat = lat; this.lon = lon; if (z != null) this.zoom = z; this.draw(); }
   zoomBy(d, cx, cy) {
-    const nz = Math.max(11, Math.min(18.5, this.zoom + d));
+    const nz = Math.max(7, Math.min(18.5, this.zoom + d));
     if (cx != null) {
       const [la, lo] = this.toLatLon(cx, cy);
       this.zoom = nz;
@@ -75,7 +75,7 @@ class CityMapView {
     for (let i = 0; i < line.length; i += 2) { a = Math.min(a, line[i]); b = Math.max(b, line[i]); c = Math.min(c, line[i + 1]); d = Math.max(d, line[i + 1]); }
     this.lat = (a + b) / 2; this.lon = (c + d) / 2;
     let z = 17.5;
-    while (z > 11) {
+    while (z > 7) {
       const w = T.lonToX(d, z) - T.lonToX(c, z), h = T.latToY(a, z) - T.latToY(b, z);
       if (w <= this.w - pad * 2 && h <= this.h - pad * 2) break;
       z -= 0.25;

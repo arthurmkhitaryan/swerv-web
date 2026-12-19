@@ -277,10 +277,13 @@ T.latToY = (lat, z) => { const s = Math.sin(rad(lat)); return (0.5 - Math.log((1
 T.xToLon = (x, z) => x / (256 * 2 ** z) * 360 - 180;
 T.yToLat = (y, z) => { const n = Math.PI - 2 * Math.PI * y / (256 * 2 ** z); return 180 / Math.PI * Math.atan(Math.sinh(n)); };
 
-/* ---------- улицы Еревана: yerevan.bin (OpenStreetMap, собран tools/make_city.py) ---------- */
+/* ---------- улицы всей Армении: armenia.bin (OpenStreetMap, собран tools/make_city.py) ---------- */
 const BASE_Z = 16;
-T.CITY = { LAT0: 40.06, LAT1: 40.26, LON0: 44.38, LON1: 44.66, BASE_Z };
-T.cityCovers = (lat, lon) => lat >= 40.06 && lat <= 40.26 && lon >= 44.38 && lon <= 44.66;
+T.CITY = { LAT0: 38.8, LAT1: 41.31, LON0: 43.4, LON1: 46.7, BASE_Z };
+/** Рамка Армении. Точка в рамке, но далеко от дорог (соседние страны) — маршрут уходит в OSRM. */
+T.cityCovers = (lat, lon) => lat >= 38.8 && lat <= 41.31 && lon >= 43.4 && lon <= 46.7;
+/** Старая рамка Еревана: для подписей и центра карты по умолчанию. */
+T.inYerevan = (lat, lon) => lat >= 40.06 && lat <= 40.26 && lon >= 44.38 && lon <= 44.66;
 T.parseCity = function (buf) {
   const d = new DataView(buf), u8 = new Uint8Array(buf), dec = new TextDecoder();
   let o = 0;
@@ -337,27 +340,28 @@ T.parseCity = function (buf) {
   return c;
 };
 
-/** Поиск улицы по названию без интернета: середина самой длинной линии подписи этой улицы. */
-T.searchStreets = function (c, q) {
-  const norm = s => s.toLowerCase().replace(/ё/g, 'е').replace(/\b(ул|улица|пр|пр-т|проспект|пл|площадь|пер|переулок|бул|бульвар|ш|шоссе)\.?\s*/g, '').replace(/[^a-zа-я0-9Ա-և -]/g, ' ').replace(/\s+/g, ' ').trim();
-  const qn = norm(q.replace(/,?\s*(ереван|yerevan|երևան)/ig, '').replace(/\d+[а-я]?\b/g, ''));
+/** Поиск улицы или трассы по названию без интернета, по всей Армении. Одноимённые улицы в разных
+ *  городах — отдельные строки (дальше 3 км друг от друга); ближе к точке (lat0, lon0) — выше. */
+T.searchStreets = function (c, q, lat0 = 40.1792, lon0 = 44.5133) {
+  const norm = s => s.toLowerCase().replace(/ё/g, 'е').replace(/\b(ул|улица|пр|пр-т|проспект|пл|площадь|пер|переулок|бул|бульвар|ш|шоссе|трасса)\.?\s*/g, '').replace(/[^a-zа-я0-9Ա-և -]/g, ' ').replace(/\s+/g, ' ').trim();
+  const qn = norm(q.replace(/,?\s*(ереван|yerevan|երևան|армения|armenia)/ig, '').replace(/\d+[а-я]?\b/g, ''));
   if (qn.length < 2) return [];
   const stem = qn.length > 4 ? qn.replace(/(ая|ой|ий|ого|ы|а|я|и|е|у)$/, '') : qn;
-  const best = new Map();
+  const found = [];
   for (let w = 0; w < c.lcls.length; w++) {
     const ni = c.lname[w]; if (ni < 0) continue;
     const name = c.names[ni], nn = norm(name);
     if (!nn.includes(stem)) continue;
     const a = c.lstart[w], b = c.lstart[w + 1];
     let len = 0; for (let k = a + 1; k < b; k++) len += Math.hypot(c.lpx[k] - c.lpx[k - 1], c.lpy[k] - c.lpy[k - 1]);
-    const cur = best.get(ni);
-    if (!cur || len > cur.len) {
-      const mid = a + Math.floor((b - a) / 2);
-      best.set(ni, { name, len, lat: c.llat[mid] / 1e5, lon: c.llon[mid] / 1e5, starts: nn.startsWith(stem) || nn.split(' ').some(x => x.startsWith(stem)) });
-    }
+    const mid = a + Math.floor((b - a) / 2), lat = c.llat[mid] / 1e5, lon = c.llon[mid] / 1e5;
+    const same = found.find(r => r.ni === ni && T.dist(r.lat, r.lon, lat, lon) < 3000);
+    if (same) { if (len > same.len) Object.assign(same, { len, lat, lon }); continue; }
+    found.push({ ni, name, len, lat, lon, starts: nn.startsWith(stem) || nn.split(' ').some(x => x.startsWith(stem)) });
   }
-  return [...best.values()].sort((x, y) => (y.starts - x.starts) || (y.len - x.len)).slice(0, 6)
-    .map(r => ({ name: r.name, sub: 'улица, Ереван · без интернета, середина улицы', lat: r.lat, lon: r.lon }));
+  for (const r of found) r.km = T.dist(lat0, lon0, r.lat, r.lon) / 1000;
+  return found.sort((x, y) => (y.starts - x.starts) || (x.km - y.km)).slice(0, 8)
+    .map(r => ({ name: r.name, sub: (/^трасса/.test(r.name) ? 'трасса' : 'улица') + ' · без интернета, середина', lat: r.lat, lon: r.lon, km: r.km }));
 };
 
 /* ---------- маршрут без интернета: Дейкстра по встроенным улицам ---------- */
