@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const F = T.fmt;
 const app = $('#app');
-const VERSION = '0.6.1-web';
+const VERSION = '0.7-web';
 
 /* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
 const mem = {};
@@ -26,19 +26,24 @@ const DB = {
   async open() {
     try {
       this.idb = await new Promise((res, rej) => {
-        const r = indexedDB.open('traffic-test', 1);
+        const r = indexedDB.open('traffic-test', 2);
         r.onupgradeneeded = () => {
           const d = r.result;
           for (const s of STORES) {
+            if (d.objectStoreNames.contains(s)) continue;
             const os = d.createObjectStore(s, { keyPath: 'id', autoIncrement: true });
             if (['points', 'events', 'eta'].includes(s)) os.createIndex('trip', 'tripId');
           }
+          // 0.7: общая модель с сервера и прочее «ключ → значение».
+          if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv', { keyPath: 'id' });
         };
         r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
         setTimeout(() => rej(new Error('timeout')), 4000);
       });
-    } catch (e) { this.idb = null; this.mem = Object.fromEntries(STORES.map(s => [s, new Map()])); this.seq = 1; }
+    } catch (e) { this.idb = null; this.mem = Object.fromEntries(STORES.concat('kv').map(s => [s, new Map()])); this.seq = 1; }
   },
+  async kvGet(k) { try { const v = await this.get('kv', k); return v ? v.v : null; } catch (e) { return null; } },
+  async kvSet(k, v) { try { if (!this.idb) { this.mem.kv.set(k, { id: k, v }); return; } await this.req('kv', 'readwrite', os => os.put({ id: k, v })); } catch (e) { } },
   req(store, mode, fn) {
     return new Promise((res, rej) => {
       const tx = this.idb.transaction(store, mode), os = tx.objectStore(store), r = fn(os);
@@ -256,6 +261,7 @@ const REC = {
     wakeLock(false);
     if (t.demo) { clock.normal(); GPS.drive = null; GPS.startDemo(); }
     go('summary-' + t.id, true);
+    setTimeout(() => SYNC.run(), 1500);
     toast(reason === 'arrived' ? 'Вы на финише, поездка записана' : reason === 'cancelled' ? 'Поездка отменена' : 'Поездка закончена');
     try { navigator.vibrate && navigator.vibrate(200); } catch (e) { }
   }
@@ -369,6 +375,7 @@ async function render() {
   if (SCREEN === 'summary') return screenSummary(id);
   if (SCREEN === 'history') return screenHistory();
   if (SCREEN === 'settings') return screenSettings();
+  if (SCREEN === 'score') return screenScore();
   SCREEN = 'main'; return screenMain();
 }
 app.addEventListener('click', e => {
@@ -378,6 +385,103 @@ app.addEventListener('click', e => {
   else if (act === 'gps') { if (GPS.status === 'no') gpsHelp(); else if (!GPS.fresh()) toast('Ищем спутники. Выйдите на улицу или подождите'); }
   else if (ACTIONS[act]) ACTIONS[act](a, e);
 });
+
+/* ---------- 0.7: общий прогноз (сервер Swerv) ----------
+   По коду приглашения телефон получает ключ устройства и после каждой поездки отправляет её на сервер.
+   Общая модель (скорости участков по всем машинам) и табло точности скачиваются и без кода. */
+/** Адрес сервера по умолчанию; пока пусто, его вписывают в настройках. */
+const DEFAULT_SERVER = '';
+const CONSENT_V = 'v2';
+const SYNC = {
+  busy: false, shared: null, sharedRaw: null, score: null, scoreAt: 0, lastError: null,
+  url() { return (store.get('srv', '') || DEFAULT_SERVER).replace(/\/+$/, ''); },
+  joined() { return !!store.get('srvToken', ''); },
+  on() { return this.joined() && store.get('srvOn', true); },
+  async call(method, path, body, auth) {
+    const u = this.url(); if (!u) throw new Error('Нет адреса сервера');
+    const h = { 'Content-Type': 'application/json' };
+    if (auth) h.Authorization = 'Bearer ' + store.get('srvToken', '');
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 30000);
+    try {
+      const r = await fetch(u + path, { method, headers: h, body: body ? JSON.stringify(body) : undefined, signal: ctl.signal, cache: 'no-store' });
+      let js = null; try { js = await r.json(); } catch (e) { }
+      return { status: r.status, js, etag: r.headers.get('ETag') };
+    } finally { clearTimeout(tm); }
+  },
+  /** Вход по коду приглашения (после согласия). Поездки, законченные раньше входа, остаются только на телефоне. */
+  async join(url, invite) {
+    store.set('srv', url.trim().replace(/\/+$/, ''));
+    const r = await this.call('POST', '/v1/join', { invite, car_id: carId(), platform: 'web', app_version: VERSION, consent: CONSENT_V });
+    if (r.status !== 201) throw new Error(r.js && r.js.message || 'Сервер ответил ' + r.status);
+    store.set('srvToken', r.js.token); store.set('srvDevice', r.js.device_id); store.set('srvSince', Date.now()); store.set('srvOn', true);
+    store.set('srvConsent', CONSENT_V);
+    return r.js;
+  },
+  /** Поездки в очереди: настоящие, законченные после входа, не отменённые и ещё не отправленные. */
+  async pending() {
+    const since = store.get('srvSince', 0);
+    return (await DB.all('trips')).filter(t => t.status === 'done' && !t.demo && t.carId !== 'DEMO' && t.valid !== false && t.endMs >= since && !t.sync && T.durationS(t) >= 60);
+  },
+  async payload(t) {
+    const events = (await DB.byTrip('events', t.id)).sort((a, b) => a.t - b.t);
+    const trip = Object.assign(T.tripJson(t, events), { start_ms: t.startMs, end_ms: t.endMs, app_version: VERSION, yandex_eta_s: t.yandexMin != null ? Math.round(t.yandexMin * 60) : null });
+    delete trip.route_name; delete trip.route_id; // название маршрута («Дом», «Работа») на сервер не уходит
+    // Первые и последние 200 м пути и 200 м вокруг финиша остаются на телефоне: так не видно дома и работы.
+    const all = (await DB.byTrip('points', t.id)).sort((a, b) => a.t - b.t), f = all[0], l = all[all.length - 1], far = (p, q) => !q || T.dist(p.lat, p.lon, q.lat, q.lon) >= 200;
+    const pts = all.filter(p => far(p, f) && far(p, l) && (t.destLat == null || far(p, { lat: t.destLat, lon: t.destLon }))).map(p => [p.t, p.lat, p.lon, p.speed ?? null, p.acc ?? null]);
+    return { app_version: VERSION, trip, points: pts };
+  },
+  /** Отправить очередь. Ошибка сети — попробуем позже; отказ сервера (демо, мусор) — больше не пробуем. */
+  async run() {
+    if (this.busy || !this.on() || !navigator.onLine) return;
+    this.busy = true;
+    try {
+      for (const t of await this.pending()) {
+        let r;
+        try { r = await this.call('POST', '/v1/trips', await this.payload(t), true); } catch (e) { this.lastError = 'нет связи с сервером'; break; }
+        if (r.status === 401 || r.status === 403) { this.lastError = r.js && r.js.message || 'сервер не узнал телефон'; if (r.status === 401) { store.set('srvToken', ''); } break; }
+        if (r.status === 429 || r.status >= 500) { this.lastError = r.js && r.js.message || 'сервер занят'; break; }
+        t.sync = r.status === 200 || r.status === 201 ? 'sent' : 'rejected:' + (r.js && r.js.error || r.status);
+        t.syncAt = Date.now(); await DB.put('trips', t);
+        this.lastError = null;
+      }
+    } finally { this.busy = false; }
+    if (SCREEN === 'settings') showSync();
+  },
+  /** Общая модель: качается при изменении (ETag), хранится на телефоне, работает и без сети. */
+  async loadModel(force) {
+    if (!this.sharedRaw) { const c = await DB.kvGet('model'); if (c && c.json) { this.sharedRaw = c; this.shared = T.Learn.fromShared(c.json); } }
+    if (!this.url() || !navigator.onLine) return this.shared;
+    if (!force && Date.now() - store.get('modelAt', 0) < 3600000) return this.shared;
+    try {
+      const u = this.url() + '/v1/model', h = {};
+      if (this.sharedRaw && this.sharedRaw.etag) h['If-None-Match'] = this.sharedRaw.etag;
+      const r = await fetch(u, { headers: h, cache: 'no-store' });
+      store.set('modelAt', Date.now());
+      if (r.status === 200) {
+        const json = await r.json(), m = T.Learn.fromShared(json);
+        if (m) { this.sharedRaw = { etag: r.headers.get('ETag'), json }; this.shared = m; await DB.kvSet('model', this.sharedRaw); PLAN.model = null; OUR.key = null; }
+      }
+    } catch (e) { }
+    return this.shared;
+  },
+  async loadScore() {
+    if (!this.url()) return null;
+    if (this.score && Date.now() - this.scoreAt < 120000) return this.score;
+    try { const r = await this.call('GET', '/v1/score'); if (r.status === 200) { this.score = r.js; this.scoreAt = Date.now(); } } catch (e) { }
+    return this.score;
+  },
+  /** Выйти: сервер удаляет устройство и все его поездки, телефон больше ничего не отправляет. */
+  async leave() {
+    const r = await this.call('DELETE', '/v1/me', null, true);
+    if (r.status !== 200 && r.status !== 401) throw new Error(r.js && r.js.message || 'Сервер ответил ' + r.status);
+    store.set('srvToken', ''); store.set('srvOn', false);
+    for (const t of await DB.all('trips')) if (t.sync === 'sent') { t.sync = 'deleted'; await DB.put('trips', t); }
+    return r.js ? r.js.deleted_trips || 0 : 0;
+  }
+};
+window.addEventListener('online', () => { SYNC.run(); SYNC.loadModel(); });
+
 const ACTIONS = {};
 
 /* ---------- экран: согласие ---------- */
@@ -385,7 +489,8 @@ function screenConsent() {
   app.innerHTML = `${header('Тест пробок · Ереван', 'Перед первой поездкой')}
   <div class="sec"><div class="label">Что записывает приложение</div>
   <p>Во время поездки, которую вы начали сами, приложение записывает GPS-трек: координаты, скорость, курс, точность и время. Ещё оно сохраняет время в пути по Яндексу, которое вы вводите, и ваши отметки в пути (авария, перекрытие, остановка).</p>
-  <p>Вне поездок ничего не записывается. Данные хранятся только на этом телефоне, пока вы сами не выгрузите их кнопкой «Экспорт».</p></div>
+  <p>Вне поездок ничего не записывается. Данные хранятся только на этом телефоне, пока вы сами не выгрузите их кнопкой «Экспорт».</p>
+  <p>Отправлять поездки в общий прогноз Swerv можно отдельно, по коду приглашения в Настройках. Перед этим приложение покажет, что именно уходит на сервер, и спросит ещё раз.</p></div>
   <div class="card sec"><div class="label">Номер машины в данных</div><div class="num" style="font-family:var(--display);font-size:22px;font-weight:600">${esc(carId())}</div><p class="small muted">Стоит вместо вашего имени.</p></div>
   <label class="check"><input type="checkbox" id="agree"> Я согласен(на) на запись моих тестовых поездок</label>
   <button class="go" id="cgo" disabled><span>Продолжить</span>${ICON.arrow}</button>`;
@@ -404,11 +509,14 @@ const PLAN = { list: null, sel: 0, routeId: null, key: null, busy: false };
 /** Модель участков улиц по всем своим поездкам (learn.js); пересобирается, когда появляются новые поездки. */
 async function learnedModel() {
   const trips = (await DB.all('trips')).filter(t => t.status === 'done' && t.valid !== false && t.endMs && counted(t));
-  const key = GPS.demo() + '|' + trips.length + '|' + (trips.length ? Math.max(...trips.map(t => t.endMs)) : 0) + '|' + extraHolidays().join(',');
+  const sh = GPS.demo() ? null : SYNC.shared;
+  const key = GPS.demo() + '|' + trips.length + '|' + (trips.length ? Math.max(...trips.map(t => t.endMs)) : 0) + '|' + extraHolidays().join(',') + '|' + (sh ? sh.id : '');
   if (PLAN.model && PLAN.modelKey === key) return PLAN.model;
   const list = [];
   for (const t of trips) list.push({ startMs: t.startMs, durationS: T.durationS(t), destLat: t.destLat, destLon: t.destLon, model: t.model || null, weather: t.weather || null, points: await DB.byTrip('points', t.id) });
-  PLAN.model = T.Learn.build(list, extraHolidays()); PLAN.modelKey = key;
+  // Своя модель, поверх неё общая с сервера (если есть); без общей остаётся своя.
+  PLAN.local = T.Learn.build(list, extraHolidays());
+  PLAN.model = T.Learn.merge(PLAN.local, sh); PLAN.modelKey = key;
   return PLAN.model;
 }
 const extraHolidays = () => store.get('holidays', []);
@@ -543,8 +651,8 @@ async function screenMain() {
   </div>
   <div class="sec"><button class="go" data-act="start" ${sel ? '' : 'disabled'}><span>Начать поездку</span>${ICON.arrow}</button>
   <p class="small muted">Нажмите в момент выезда. Поездка закончится сама в радиусе финиша. Экран должен оставаться включённым, а приложение открытым: так Safari продолжает писать GPS.</p></div>
-  <div class="rows"><button class="row" data-act="history"><span class="grow"><span class="t1">История и экспорт</span><span class="t2 num">${sc ? 'Средняя ошибка: наш ' + F.dec1(sc.maeOur) + ' мин · Яндекс ' + F.dec1(sc.maeYa) + ' мин · ' + sc.n + ' ' + plural(sc.n, 'поездка', 'поездки', 'поездок') : trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' записано'}</span></span>${ICON.chev}</button></div>
-  <p class="foot">Данные хранятся только на этом телефоне · версия ${VERSION}</p>`;
+  <div class="rows"><button class="row" data-act="score"><span class="grow"><span class="t1">Табло точности</span><span class="t2">Swerv против Яндекса${SYNC.url() ? ': мои поездки и все машины' : ' по моим поездкам'}</span></span>${ICON.chev}</button><button class="row" data-act="history"><span class="grow"><span class="t1">История и экспорт</span><span class="t2 num">${sc ? 'Средняя ошибка: наш ' + F.dec1(sc.maeOur) + ' мин · Яндекс ' + F.dec1(sc.maeYa) + ' мин · ' + sc.n + ' ' + plural(sc.n, 'поездка', 'поездки', 'поездок') : trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' записано'}</span></span>${ICON.chev}</button></div>
+  <p class="foot">${SYNC.on() ? 'Поездки отправляются в общий прогноз' : 'Данные хранятся только на этом телефоне'} · версия ${VERSION}</p>`;
   const ya = $('#ya'); ya.value = store.get('ya', '') || '';
   ya.oninput = () => { store.set('ya', ya.value.replace(/\D/g, '')); YA.typed = true; };
   YA.typed = !!ya.value; YA.key = null;
@@ -814,6 +922,8 @@ async function screenSummary(id) {
     ${bar('Яндекс', ya, 'var(--muted)', ya == null ? 'не введён' : t.yandexMin + ' мин, ' + F.errorWords(ya, fact))}
   </div>
   ${verdict}
+  ${our != null && !t.demo ? `<button class="btn" data-act="sharecard" data-id="${t.id}">Поделиться: ${esc(shareText(t))}</button>` : ''}
+  ${t.sync === 'sent' ? '<p class="small muted">Отправлена в общий прогноз</p>' : ''}
   ${t.p90S != null ? `<p class="small muted">Наш интервал «не дольше ${F.minutes(t.p90S)}»: ${fact <= t.p90S ? 'уложились' : 'не уложились'}</p>` : ''}
   ${t.method ? `<p class="small muted">Основа нашего прогноза: ${esc(t.method)}</p>` : ''}
   <div class="sec"><div class="label">Маршрут и пробки</div>
@@ -843,6 +953,139 @@ async function screenSummary(id) {
   else if (t.startLat != null) routeVariants(t.startLat, t.startLon, t.destLat, t.destLon).then(l => showPlan(l && l[0]), () => { });
 }
 ACTIONS.done = () => go('main');
+
+/* ---------- 0.7: согласие на общий прогноз, табло точности, карточка поездки ---------- */
+/** Что уходит на сервер и зачем: показывается перед входом по коду приглашения. Версия CONSENT_V. */
+function serverConsentHtml() {
+  return `<h2>Общий прогноз Swerv</h2>
+  <p class="small">Участие добровольное. Без него приложение работает как раньше, все поездки остаются только на этом телефоне.</p>
+  <div class="label">Что отправляется на сервер</div>
+  <p class="small">После каждой поездки, которую вы закончили после подключения: GPS-точки пути (координаты, скорость, точность, время), время начала и конца, наш прогноз и время Яндекса на старте, погода и тип дня, отметки в пути (только вид отметки и время), номер машины ${esc(carId())} вместо имени.</p>
+  <div class="label">Что не отправляется</div>
+  <p class="small">Первые и последние 200 м пути и 200 м вокруг финиша, чтобы не было видно, где вы живёте и работаете. Названия маршрутов. Имя, телефон, контакты. Поездки до подключения и демо-поездки. Вне поездок приложение GPS не пишет вообще.</p>
+  <div class="label">Зачем</div>
+  <p class="small">Чтобы прогноз учился на поездках всех машин сразу: сколько едут по каждому участку улицы в этот час и в такой день. Всем телефонам сервер отдаёт только общие скорости по участкам и общий счёт против Яндекса, без треков и номеров машин.</p>
+  <div class="label">Как отказаться и удалить</div>
+  <p class="small">Настройки → «Общий прогноз»: выключите «Отправлять поездки», и новые поездки останутся на телефоне. Кнопка «Удалить мои данные с сервера» удаляет все ваши поездки с сервера и отключает телефон; из общего прогноза они уходят в течение нескольких минут. Ваши поездки хранятся на сервере, пока вы их не удалите.</p>
+  <label class="check"><input type="checkbox" id="sagree"> Согласен(на) отправлять мои поездки на сервер Swerv на этих условиях</label>`;
+}
+function showSync() {
+  const el = $('#sync'); if (!el) return;
+  const url = SYNC.url();
+  if (!SYNC.joined()) {
+    el.innerHTML = `<div class="field"><label for="srv">Адрес сервера</label><input id="srv" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${esc(url)}"></div>
+    <div class="field"><label for="inv">Код приглашения</label><input id="inv" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="например, J2ALTVFN"></div>
+    <button class="btn ink" data-act="join">Подключиться</button><p class="small" id="joinmsg"></p>
+    <p class="small muted">${SYNC.shared ? 'Общий прогноз уже работает: ' + SYNC.shared.shared.trips + ' ' + plural(SYNC.shared.shared.trips, 'поездка', 'поездки', 'поездок') + ' ' + SYNC.shared.shared.cars + ' ' + plural(SYNC.shared.shared.cars, 'машины', 'машин', 'машин') + '. ' : ''}С кодом приглашения ваши поездки тоже будут учить общий прогноз. Перед подключением покажем, что именно отправляется.</p>`;
+    $('#srv').onchange = e => { store.set('srv', e.target.value.trim()); store.set('modelAt', 0); SYNC.loadModel(true); };
+    return;
+  }
+  DB.all('trips').then(async all => {
+    const sent = all.filter(t => t.sync === 'sent').length, rej = all.filter(t => /^rejected/.test(t.sync || '')).length, q = (await SYNC.pending()).length;
+    if (!el.isConnected) return;
+    el.innerHTML = `<div class="kv"><div><span>Сервер</span><span>${esc(url.replace(/^https?:\/\//, ''))}</span></div><div><span>Отправлено</span><span class="num">${sent}${rej ? ', не принято ' + rej : ''}</span></div><div><span>Ждут отправки</span><span class="num">${q}</span></div>
+      <div><span>Общий прогноз</span><span>${SYNC.shared ? SYNC.shared.shared.trips + ' ' + plural(SYNC.shared.shared.trips, 'поездка', 'поездки', 'поездок') + ', машин: ' + SYNC.shared.shared.cars : 'ещё не скачан'}</span></div></div>
+    ${SYNC.lastError ? `<p class="small" style="color:var(--warn)">Последняя попытка: ${esc(SYNC.lastError)}</p>` : ''}
+    <label class="check"><input type="checkbox" id="srvon" ${store.get('srvOn', true) ? 'checked' : ''}> Отправлять поездки</label>
+    <div class="btns"><button class="btn" data-act="syncnow">Отправить сейчас</button><button class="btn" data-act="consentshow">Что отправляется</button></div>
+    <button class="btn danger" data-act="leave">Удалить мои данные с сервера</button>`;
+    $('#srvon', el).onchange = e => { store.set('srvOn', e.target.checked); toast(e.target.checked ? 'Поездки снова отправляются' : 'Новые поездки останутся на телефоне'); if (e.target.checked) SYNC.run(); };
+  });
+}
+ACTIONS.join = () => {
+  const url = ($('#srv').value || '').trim(), inv = ($('#inv').value || '').trim(), msg = $('#joinmsg');
+  if (!/^(https:\/\/[^\s/]+|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(url)) { msg.textContent = 'Впишите адрес сервера, начиная с https://'; return; }
+  if (!inv) { msg.textContent = 'Впишите код приглашения'; return; }
+  sheet(serverConsentHtml() + `<button class="go" id="sjoin" disabled><span>Подключиться</span>${ICON.arrow}</button><button class="btn" data-close>Не сейчас</button>`, (root, close) => {
+    $('[data-close]', root).onclick = close;
+    $('#sagree', root).onchange = e => { $('#sjoin', root).disabled = !e.target.checked; };
+    $('#sjoin', root).onclick = async () => {
+      $('#sjoin', root).disabled = true;
+      try { await SYNC.join(url, inv); close(); toast('Подключено. Поездки после этого момента будут отправляться'); SYNC.loadModel(true); SYNC.run(); showSync(); }
+      catch (e) { close(); msg.textContent = 'Не получилось: ' + e.message; }
+    };
+  });
+};
+ACTIONS.consentshow = () => sheet(serverConsentHtml().replace(/<label class="check">[\s\S]*<\/label>/, '') + '<button class="btn" data-close>Понятно</button>', (r, close) => { $('[data-close]', r).onclick = close; });
+ACTIONS.syncnow = async () => { toast('Отправляем…'); await SYNC.run(); toast(SYNC.lastError ? 'Не получилось: ' + SYNC.lastError : 'Готово'); };
+ACTIONS.leave = () => confirmSheet('Удалить мои данные с сервера?', 'Сервер удалит все поездки этого телефона и отключит его. Из общего прогноза они уйдут в течение нескольких минут. На телефоне поездки останутся.', 'Удалить с сервера', async () => {
+  try { const n = await SYNC.leave(); toast('С сервера удалено поездок: ' + n); } catch (e) { toast('Не получилось: ' + e.message); }
+  showSync();
+}, true);
+
+/** Табло точности: наш прогноз на старте против Яндекса, по своим поездкам и по всем машинам на сервере. */
+async function screenScore() {
+  const trips = (await DB.all('trips')).filter(t => t.status === 'done' && counted(t) && t.valid !== false);
+  const rows = trips.map(t => ({ factS: T.durationS(t), ourS: t.etaS, ourP90S: t.p90S, yandexS: t.yandexMin != null ? t.yandexMin * 60 : null }));
+  const sc = T.score(rows);
+  let win = 0, tie = 0;
+  for (const r of rows) if (r.ourS != null && r.yandexS != null && r.factS > 0) { const d = Math.abs(r.ourS - r.factS) - Math.abs(r.yandexS - r.factS); if (Math.abs(d) < 30) tie++; else if (d < 0) win++; }
+  const block = (title, n, our, ya, closer, ties, extra) => `<div class="card sec"><div class="label">${title}</div>
+    ${n ? `<div class="score2"><div><span class="small muted">Swerv ошибается в среднем на</span><b class="num">${F.dec1(our)} мин</b></div><div><span class="small muted">Яндекс</span><b class="num">${F.dec1(ya)} мин</b></div></div>
+    <p class="small">${our <= ya ? '<span style="color:var(--good)">Swerv точнее</span>' : '<span style="color:var(--bad)">Яндекс пока точнее</span>'} · ближе был Swerv в ${closer} из ${n} ${plural(n, 'поездки', 'поездок', 'поездок')}${ties ? ', ничьих ' + ties : ''}</p>${extra || ''}`
+    : '<p class="small muted">Пока нет поездок, где на старте был и наш прогноз, и время Яндекса.</p>'}</div>`;
+  app.innerHTML = `${header('Табло точности', 'Прогноз на старте против факта', { back: true })}
+  <p class="small muted">Ошибка: насколько время в пути, обещанное на старте, разошлось с тем, сколько ехали на самом деле. Меньше — лучше.</p>
+  ${block('Мои поездки' + (GPS.demo() ? ' · с демо' : ''), sc ? sc.n : 0, sc && sc.maeOur, sc && sc.maeYa, win, tie)}
+  <div id="allscore">${SYNC.url() ? '<p class="small muted">Загружаем общий счёт…</p>' : '<div class="card sec"><div class="label">Все машины</div><p class="small muted">Общий счёт появится, когда в Настройках будет адрес сервера Swerv.</p></div>'}</div>`;
+  if (!SYNC.url()) return;
+  const s = await SYNC.loadScore(); const el = $('#allscore'); if (!el || SCREEN !== 'score') return;
+  if (!s) { el.innerHTML = '<div class="card sec"><div class="label">Все машины</div><p class="small muted">Сервер сейчас не отвечает.</p></div>'; return; }
+  const a = s.all, w = s.week;
+  el.innerHTML = block('Все машины · ' + s.cars + ' ' + plural(s.cars, 'машина', 'машины', 'машин'), a.n, a.our_mae_s / 60, a.ya_mae_s / 60, a.ours_closer || 0, a.ties || 0,
+    w && w.n ? `<p class="small muted">За 7 дней: Swerv ${F.dec1(w.our_mae_s / 60)} мин, Яндекс ${F.dec1(w.ya_mae_s / 60)} мин, ${w.n} ${plural(w.n, 'поездка', 'поездки', 'поездок')}</p>` : '');
+}
+ACTIONS.score = () => go('score');
+
+/** Карточка после поездки для друга или сторис: «Swerv ошибся на N мин, Яндекс на M». 1080×1350. */
+function errMin(s) {
+  s = Math.abs(s);
+  if (s < 59.5) { const x = Math.max(1, Math.round(s)); return x + ' ' + plural(x, 'секунду', 'секунды', 'секунд'); }
+  const m = Math.round(s / 60); return m + ' ' + plural(m, 'минуту', 'минуты', 'минут');
+}
+function shareText(t) {
+  const fact = T.durationS(t), ya = t.yandexMin != null ? t.yandexMin * 60 : null;
+  const a = 'Swerv ошибся на ' + errMin(t.etaS - fact);
+  return ya != null ? a + ', Яндекс на ' + errMin(ya - fact) : a;
+}
+async function shareCanvas(t) {
+  const W = 1080, H = 1350, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d'), fact = T.durationS(t), ya = t.yandexMin != null ? t.yandexMin * 60 : null;
+  try { await document.fonts.load('600 80px Unbounded'); await document.fonts.load('500 40px Onest'); } catch (e) { }
+  const D = "'Unbounded', system-ui, sans-serif", X = "'Onest', system-ui, sans-serif";
+  g.fillStyle = '#14110F'; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#E9785A'; g.font = '600 64px ' + D; g.fillText('Swerv', 80, 150);
+  g.fillStyle = '#A99F94'; g.font = '500 36px ' + X; g.fillText('прогноз пробок · Ереван', 80, 210);
+  g.fillText(new Date(t.startMs).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) + ' · в пути ' + F.minutes(fact), 80, 330);
+  const row = (y, name, err, color, best) => {
+    g.fillStyle = best ? '#26201C' : '#1E1A17'; g.beginPath(); g.roundRect ? g.roundRect(60, y, W - 120, 260, 36) : g.rect(60, y, W - 120, 260); g.fill();
+    g.fillStyle = '#A99F94'; g.font = '500 40px ' + X; g.fillText(name + ' ошибся на', 110, y + 90);
+    let fs = 92; g.font = '600 ' + fs + 'px ' + D;
+    while (fs > 48 && g.measureText(err).width > W - 220) { fs -= 4; g.font = '600 ' + fs + 'px ' + D; }
+    g.fillStyle = color; g.fillText(err, 110, y + 205);
+  };
+  const eo = Math.abs(t.etaS - fact), ey = ya != null ? Math.abs(ya - fact) : null;
+  row(420, 'Swerv', errMin(eo), '#E9785A', ey == null || eo <= ey);
+  if (ey != null) row(720, 'Яндекс', errMin(ey), '#F3EDE4', ey < eo);
+  g.fillStyle = '#F3EDE4'; g.font = '600 46px ' + D;
+  const verdict = ey == null ? '' : Math.abs(eo - ey) < 30 ? 'Ничья' : eo < ey ? 'Swerv точнее на ' + errMin(ey - eo) : 'В этот раз точнее Яндекс';
+  if (verdict) g.fillText(verdict, 80, 1100);
+  g.fillStyle = '#A99F94'; g.font = '500 34px ' + X; g.fillText('Время обещано на старте, факт по GPS', 80, 1250);
+  return c;
+}
+ACTIONS.sharecard = async a => {
+  const t = await DB.get('trips', Number(a.dataset.id)); if (!t || t.etaS == null) return;
+  const text = shareText(t);
+  try {
+    const c = await shareCanvas(t), blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    const file = new File([blob], 'swerv-' + new Date(t.startMs).toISOString().slice(0, 10) + '.png', { type: 'image/png' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], text }); return; }
+    if (navigator.share) { await navigator.share({ text }); return; }
+    const u = URL.createObjectURL(blob), l = document.createElement('a'); l.href = u; l.download = file.name; l.click(); setTimeout(() => URL.revokeObjectURL(u), 5000);
+    toast('Картинка сохранена');
+  } catch (e) { if (e && e.name !== 'AbortError') toast('Не получилось поделиться'); }
+};
+
 
 /* ---------- экран: история и экспорт ---------- */
 const HIST = { filter: 0 };
@@ -950,6 +1193,7 @@ function screenSettings() {
   <div class="sec"><div class="label">Точки GPS</div><div class="seg" role="group" aria-label="Как часто записывать GPS">${[1, 2, 5].map(v => `<button data-act="iv" data-v="${v}" aria-pressed="${v === iv}">раз в ${v} с</button>`).join('')}</div>
   <p class="small muted">Раз в секунду точнее всего для пробок. iPhone сам решает, как часто отдавать точки браузеру, обычно около раза в секунду в движении.</p></div>
   <div class="sec"><div class="label">Оформление</div><div class="seg" role="group" aria-label="Тема">${[['auto', 'Как в iPhone'], ['dark', 'Тёмная'], ['light', 'Светлая']].map(([k, n]) => `<button data-act="th" data-v="${k}" aria-pressed="${k === th}">${n}</button>`).join('')}</div></div>
+  <div class="sec"><div class="label">Общий прогноз</div><div id="sync"></div></div>
   <div class="sec"><div class="label">Время Яндекса само</div>
   <div class="field"><label for="yakey">Ключ Яндекса</label><input id="yakey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ключ из кабинета разработчика Яндекса" value="${esc(store.get('yaKey', ''))}"></div>
   <button class="btn" data-act="yatest">Проверить ключ</button><p class="small" id="yatest"></p>
@@ -968,7 +1212,7 @@ function screenSettings() {
   <p class="foot">Тест пробок, веб-версия ${VERSION}. Улицы © участники OpenStreetMap (ODbL).</p>`;
   $('#yakey').onchange = e => { store.set('yaKey', e.target.value.trim()); YA.min = null; toast(e.target.value.trim() ? 'Ключ сохранён на этом телефоне' : 'Ключ удалён'); };
   $('#hol').onchange = e => { const d = (e.target.value.match(/\d{4}-\d{2}-\d{2}/g) || []); store.set('holidays', d); e.target.value = d.join(', '); toast(d.length ? 'Дней добавлено: ' + d.length : 'Список пуст'); showFactors(); };
-  showFactors();
+  showFactors(); showSync();
   $('#demo').onchange = e => { store.set('demo', e.target.checked); GPS.restart(); toast(e.target.checked ? 'Демо-GPS включён: вы на площади Республики' : 'Демо выключено, работает настоящий GPS'); };
 }
 /** Проверка ключа: маршрут от вас (или от площади Республики) до Каскада. */
@@ -1088,9 +1332,11 @@ mq.addEventListener && mq.addEventListener('change', applyTheme);
   await loadRoutes();
   if (store.get('consent', false)) { GPS.start(); await REC.resume(); }
   render();
+  SYNC.loadModel().then(m => { if (m && SCREEN === 'main') updateMainEta(); });
+  SYNC.run(); setInterval(() => SYNC.run(), 300000);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
   setInterval(() => { if (SCREEN === 'main') { const g = $('#gps'); if (g) g.innerHTML = gpsLine(); } }, 5000);
   document.fonts && document.fonts.ready.then(() => CityMapView.redrawAll());
 })();
-window.TT = { DB, REC, GPS, store, makeSample, go, clock, PLAN };
+window.TT = { DB, REC, GPS, store, makeSample, go, clock, PLAN, SYNC };
 }

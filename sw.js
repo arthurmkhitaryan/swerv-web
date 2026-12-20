@@ -1,5 +1,5 @@
 /* Офлайн: файлы приложения и улицы Армении хранятся в кэше телефона. */
-const CACHE = 'traffic-test-v0.6-web-2';
+const CACHE = 'traffic-test-v0.7-web-1';
 const FILES = ['./', 'index.html', 'app.css', 'core.js', 'router.js', 'learn.js', 'map.js', 'app.js', 'armenia.bin', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -13,6 +13,8 @@ self.addEventListener('fetch', e => {
   const url = new URL(req.url);
   // Поиск адреса и маршрут в интернете не кэшируем.
   if (/nominatim|project-osrm|open-meteo|routing\.yandex/.test(url.host)) return;
+  // Сервер Swerv (поездки, общая модель, табло) — только сеть.
+  if (/\/v1\//.test(url.pathname)) return;
   const fonts = /fonts\.(googleapis|gstatic)\.com$/.test(url.host);
   if (url.origin !== location.origin && !fonts) return;
   // Свои файлы: сначала сеть (чтобы обновления доходили), без сети — кэш. Шрифты: сначала кэш.

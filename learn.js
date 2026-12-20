@@ -142,37 +142,46 @@ const keys = (cell, dir, ms, dt) => {
 const NEED = [2, 2, 2, 1];
 
 /**
- * Модель по готовым поездкам: trips = [{startMs, durationS, destLat, destLon, points:[{t,lat,lon,speed}], model?, weather?}].
+ * Наблюдения одной поездки: средняя скорость в каждой клетке пути по направлению движения (без 100 м у старта и финиша).
+ * t = {points:[{t,lat,lon,speed}], destLat?, destLon?}. Возвращает [{c, dir, t, v, lat, lon}]. Тот же код на сервере.
+ */
+L.observe = function (t) {
+  const p = t.points; if (!p || p.length < 5) return null;
+  const s0 = p[0], acc = new Map();
+  let lastB = null;
+  for (let i = 1; i < p.length; i++) {
+    const a = p[i - 1], b = p[i];
+    if (T.dist(s0.lat, s0.lon, b.lat, b.lon) < 100 || (t.destLat != null && T.dist(b.lat, b.lon, t.destLat, t.destLon) < 100)) continue;
+    const dt = (b.t - a.t) / 1000; if (dt <= 0 || dt > 30) continue;
+    const d = T.dist(a.lat, a.lon, b.lat, b.lon);
+    let v = b.speed; if (v == null || v < 0) v = d / dt;
+    if (d > 3) lastB = bearing(a.lat, a.lon, b.lat, b.lon);
+    if (lastB == null) continue;
+    const c = L.cell(b.lat, b.lon), dir = L.dir(lastB), k = c + '|' + dir;
+    let e = acc.get(k); if (!e) acc.set(k, e = { c, dir, s: 0, n: 0, t: b.t, lat: b.lat, lon: b.lon });
+    e.s += v; e.n++;
+  }
+  return [...acc.values()].map(e => ({ c: e.c, dir: e.dir, t: e.t, v: Math.round(e.s / e.n * 100) / 100, lat: e.lat, lon: e.lon }));
+};
+
+/**
+ * Модель по готовым поездкам: trips = [{startMs, durationS, destLat, destLon, points:[{t,lat,lon,speed}] или obs, model?, weather?}].
  * Возвращает скорости участков, поправку на ошибки, множители условий, разовые и повторяющиеся замедления.
  */
 L.build = function (trips, extra) {
   const obs = [new Map(), new Map(), new Map(), new Map()], cells = new Set(), perTrip = [];
   for (const t of trips) {
-    const p = t.points; if (!p || p.length < 5) continue;
-    const s0 = p[0], acc = new Map();
-    let lastB = null;
-    for (let i = 1; i < p.length; i++) {
-      const a = p[i - 1], b = p[i];
-      if (T.dist(s0.lat, s0.lon, b.lat, b.lon) < 100 || (t.destLat != null && T.dist(b.lat, b.lon, t.destLat, t.destLon) < 100)) continue;
-      const dt = (b.t - a.t) / 1000; if (dt <= 0 || dt > 30) continue;
-      const d = T.dist(a.lat, a.lon, b.lat, b.lon);
-      let v = b.speed; if (v == null || v < 0) v = d / dt;
-      if (d > 3) lastB = bearing(a.lat, a.lon, b.lat, b.lon);
-      if (lastB == null) continue;
-      const c = L.cell(b.lat, b.lon), dir = L.dir(lastB), k = c + '|' + dir;
-      let e = acc.get(k); if (!e) acc.set(k, e = { c, dir, s: 0, n: 0, t: b.t, lat: b.lat, lon: b.lon });
-      e.s += v; e.n++;
-    }
+    const ol = t.obs || L.observe(t); if (!ol) continue;
     const list = [];
-    for (const e of acc.values()) {
-      const v = e.s / e.n, dt = L.dayType(e.t, extra), ks = keys(e.c, e.dir, e.t, dt);
+    for (const e of ol) {
+      const v = e.v, dt = L.dayType(e.t, extra), ks = keys(e.c, e.dir, e.t, dt);
       for (let lv = 0; lv < 4; lv++) { let arr = obs[lv].get(ks[lv]); if (!arr) obs[lv].set(ks[lv], arr = []); arr.push(v); }
       cells.add(e.c); list.push({ ks, v, t: e.t, lat: e.lat, lon: e.lon });
     }
     perTrip.push(list);
   }
-  const speed = [new Map(), new Map(), new Map(), new Map()];
-  for (let lv = 0; lv < 4; lv++) for (const [k, arr] of obs[lv]) if (arr.length >= NEED[lv]) speed[lv].set(k, median(arr));
+  const speed = [new Map(), new Map(), new Map(), new Map()], count = [new Map(), new Map(), new Map(), new Map()];
+  for (let lv = 0; lv < 4; lv++) for (const [k, arr] of obs[lv]) if (arr.length >= NEED[lv]) { speed[lv].set(k, median(arr)); count[lv].set(k, arr.length); }
   // Разовые замедления: клетка в этой поездке вдвое медленнее своей обычной скорости (по другим поездкам).
   const slow = [];
   for (const list of perTrip) for (const o of list) {
@@ -205,7 +214,52 @@ L.build = function (trips, extra) {
     const a = fit.filter(has).map(ratio), b = fit.filter(t => !has(t)).map(ratio);
     factors[cond] = a.length >= 3 && b.length >= 3 ? { f: Math.max(0.7, Math.min(2, median(a) / median(b))), n: a.length, own: true } : { f: L.SEED[cond], n: a.length, own: false };
   }
-  return { speed, cells, k, spread, nFit: recent.length, factors, recurring, oneOff, trips: perTrip.length, id: Math.random() };
+  return { speed, count, cells, k, spread, nFit: recent.length, factors, recurring, oneOff, trips: perTrip.length, id: Math.random() };
+};
+
+/* ---------- общая модель (сервер Swerv) ---------- */
+/** Модель в виде для сервера и телефона: скорости участков по уровням [ключ, м/с, наблюдений], поправка и множители. */
+L.toShared = function (m) {
+  const r2 = x => Math.round(x * 100) / 100;
+  return { v: 1, speed: m.speed.map((mp, lv) => [...mp].map(([k, v]) => [k, r2(v), m.count ? m.count[lv].get(k) || 1 : 1])),
+    k: r2(m.k), spread: r2(m.spread), nFit: m.nFit, factors: m.factors, trips: m.trips };
+};
+/** Модель с сервера в том же виде, что L.build. */
+L.fromShared = function (j) {
+  if (!j || j.v !== 1 || !Array.isArray(j.speed)) return null;
+  const speed = [], count = [], cells = new Set();
+  for (let lv = 0; lv < 4; lv++) {
+    const sm = new Map(), cm = new Map();
+    for (const [k, v, n] of j.speed[lv] || []) { sm.set(k, v); cm.set(k, n); if (lv === 3) cells.add(+k.split('|')[0]); }
+    speed.push(sm); count.push(cm);
+  }
+  return { speed, count, cells, k: j.k || 1.15, spread: j.spread || 1.3, nFit: j.nFit || 0, factors: j.factors || {}, recurring: [], oneOff: [],
+    trips: j.trips || 0, id: 'S' + (j.version || ''), shared: { trips: j.trips || 0, cars: j.cars || 0, version: j.version || '', builtAt: j.built_at || null } };
+};
+/**
+ * Общая модель поверх своей: для каждого ключа берётся то, где больше наблюдений (на сервере есть и свои
+ * поездки, если они отправлены). Поправка на ошибки своя, когда своих поездок с ней 10+, иначе общая.
+ * Без общей модели остаётся своя (откат на локальную).
+ */
+L.merge = function (local, shared) {
+  if (!shared) return local;
+  if (!local || !local.trips) return Object.assign({}, shared, { recurring: local ? local.recurring : [], oneOff: local ? local.oneOff : [] });
+  const speed = [], count = [];
+  for (let lv = 0; lv < 4; lv++) {
+    const sm = new Map(shared.speed[lv]), cm = new Map(shared.count[lv]);
+    for (const [k, v] of local.speed[lv]) {
+      const n = local.count ? local.count[lv].get(k) || 1 : 1;
+      if (!sm.has(k) || (cm.get(k) || 0) < n) { sm.set(k, v); cm.set(k, n); }
+    }
+    speed.push(sm); count.push(cm);
+  }
+  const own = local.nFit >= 10 || shared.nFit < 3, factors = {};
+  for (const c of new Set([...Object.keys(local.factors || {}), ...Object.keys(shared.factors || {})])) {
+    const a = local.factors[c], b = shared.factors[c];
+    factors[c] = a && a.own ? a : b && b.own ? b : a || b;
+  }
+  return { speed, count, cells: new Set([...shared.cells, ...local.cells]), k: own ? local.k : shared.k, spread: own ? local.spread : shared.spread,
+    nFit: own ? local.nFit : shared.nFit, factors, recurring: local.recurring, oneOff: local.oneOff, trips: local.trips, id: local.id + '+' + shared.id, shared: shared.shared };
 };
 
 /** Скорость участка (м/с) из своих поездок для точки, направления и момента; уровень 0 — тот же час и тип дня. */
@@ -246,8 +300,10 @@ L.estimate = function (m, variant, learnedShare, ms, weather, extra) {
     f *= x.f;
   }
   const eta = Math.round(variant.secs * f), p90 = Math.round(eta * m.spread);
-  const parts = [learnedShare >= 0.01 ? 'участки улиц: ' + Math.round(learnedShare * 100) + '% пути по своим поездкам' : 'время по карте: своих поездок на этом пути ещё нет'];
+  const whose = m.shared ? 'поездкам всех машин' : 'своим поездкам';
+  const parts = [learnedShare >= 0.01 ? 'участки улиц: ' + Math.round(learnedShare * 100) + '% пути по ' + whose : 'время по карте: поездок на этом пути ещё нет'];
   if (m.nFit >= 3) parts.push('поправка ×' + m.k.toFixed(2) + ' по ' + m.nFit + ' поездкам');
+  if (m.shared) parts.push('общий прогноз: ' + m.shared.trips + ' поездок');
   if (cond.length) parts.push(cond.map(c => L.COND_LABEL[c]).join(', '));
   return { etaS: eta, p90S: p90, method: parts.join(' · '), n: m.nFit, rawS: Math.round(variant.secs), cond };
 };
