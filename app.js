@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const F = T.fmt;
 const app = $('#app');
-const VERSION = '0.7-web';
+const VERSION = '0.8-web';
 
 /* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
 const mem = {};
@@ -362,13 +362,15 @@ function mountMap(sel, opts) { const m = new CityMapView($(sel), opts); maps.pus
 
 async function render() {
   let h = location.hash.slice(1) || 'main';
-  if (!store.get('consent', false)) h = 'consent';
+  if (!AUTH.decided()) h = h.startsWith('auth') ? h : 'auth';
+  else if (!store.get('consent', false)) h = 'consent';
   else if (REC.trip && !h.startsWith('summary')) h = 'trip';
   else if (!REC.trip && h === 'trip') h = 'main';
   clearMaps();
   SCREEN = h.split('-')[0];
   window.scrollTo(0, 0);
   const id = Number(h.split('-')[1]);
+  if (SCREEN === 'auth') return screenAuth(h === 'auth-reg' ? 'reg' : 'login');
   if (SCREEN === 'consent') return screenConsent();
   if (SCREEN === 'route') return screenRoute(h === 'route-new' ? null : id);
   if (SCREEN === 'trip') return screenTrip();
@@ -391,7 +393,7 @@ app.addEventListener('click', e => {
    Общая модель (скорости участков по всем машинам) и табло точности скачиваются и без кода. */
 /** Адрес сервера по умолчанию; пока пусто, его вписывают в настройках. */
 const DEFAULT_SERVER = '';
-const CONSENT_V = 'v2';
+const CONSENT_V = 'v3';
 const SYNC = {
   busy: false, shared: null, sharedRaw: null, score: null, scoreAt: 0, lastError: null,
   url() { return (store.get('srv', '') || DEFAULT_SERVER).replace(/\/+$/, ''); },
@@ -439,7 +441,7 @@ const SYNC = {
       for (const t of await this.pending()) {
         let r;
         try { r = await this.call('POST', '/v1/trips', await this.payload(t), true); } catch (e) { this.lastError = 'нет связи с сервером'; break; }
-        if (r.status === 401 || r.status === 403) { this.lastError = r.js && r.js.message || 'сервер не узнал телефон'; if (r.status === 401) { store.set('srvToken', ''); } break; }
+        if (r.status === 401 || r.status === 403) { this.lastError = r.js && r.js.message || 'сервер не узнал телефон'; if (r.status === 401) AUTH.forget(); break; }
         if (r.status === 429 || r.status >= 500) { this.lastError = r.js && r.js.message || 'сервер занят'; break; }
         t.sync = r.status === 200 || r.status === 201 ? 'sent' : 'rejected:' + (r.js && r.js.error || r.status);
         t.syncAt = Date.now(); await DB.put('trips', t);
@@ -475,7 +477,7 @@ const SYNC = {
   async leave() {
     const r = await this.call('DELETE', '/v1/me', null, true);
     if (r.status !== 200 && r.status !== 401) throw new Error(r.js && r.js.message || 'Сервер ответил ' + r.status);
-    store.set('srvToken', ''); store.set('srvOn', false);
+    store.set('srvToken', ''); store.set('srvOn', false); store.set('account', null);
     for (const t of await DB.all('trips')) if (t.sync === 'sent') { t.sync = 'deleted'; await DB.put('trips', t); }
     return r.js ? r.js.deleted_trips || 0 : 0;
   }
@@ -484,13 +486,141 @@ window.addEventListener('online', () => { SYNC.run(); SYNC.loadModel(); });
 
 const ACTIONS = {};
 
+/* ---------- 0.8: аккаунт (номер телефона + пароль) ----------
+   После входа или регистрации телефон хранит ключ устройства в localStorage и больше не просит входить:
+   ключ действует, пока водитель сам не нажмёт «Выйти» (или полгода без связи с сервером).
+   Без аккаунта приложение работает как раньше, поездки остаются на телефоне. */
+const AUTH = {
+  account() { return store.get('account', null); },
+  /** Экран входа уже пройден: вошли, подключены кодом (0.7) или выбрали «Без входа». */
+  decided() { return !!this.account() || SYNC.joined() || store.get('authSkip', false); },
+  save(js) {
+    store.set('srvToken', js.token); store.set('srvDevice', js.device_id); store.set('account', js.account);
+    if (js.car_id) store.set('car', js.car_id);
+    if (!store.get('srvSince', 0)) store.set('srvSince', Date.now());
+    store.set('srvOn', true); store.set('srvConsent', CONSENT_V); store.set('authSkip', false);
+    if (js.account) store.set('lastPhone', js.account.phone);
+  },
+  /** Сервер больше не узнаёт телефон (вышли на другом устройстве, удалили аккаунт, полгода без связи): снова покажем вход. */
+  forget() { store.set('srvToken', ''); store.set('account', null); store.set('authSkip', false); },
+  async post(path, body, auth) {
+    const r = await SYNC.call('POST', path, body, auth);
+    if (r.status < 200 || r.status >= 300) throw new Error(r.js && r.js.message || 'Сервер ответил ' + r.status);
+    return r.js;
+  },
+  async register(f) {
+    const js = await this.post('/v1/register', { name: f.name, phone: f.phone, password: f.password, invite: f.invite, consent: CONSENT_V, car_id: carId(), platform: 'web', app_version: VERSION }, SYNC.joined());
+    this.save(js); return js;
+  },
+  async login(phone, password) {
+    const js = await this.post('/v1/login', { phone, password, platform: 'web', app_version: VERSION }, SYNC.joined());
+    this.save(js); return js;
+  },
+  /** Выйти на этом телефоне: ключ перестаёт действовать, поездки на сервере и на телефоне остаются. */
+  async logout() {
+    try { await SYNC.call('POST', '/v1/logout', null, true); } catch (e) { }
+    store.set('srvToken', ''); store.set('account', null); store.set('authSkip', false);
+  },
+  async password(oldP, newP) { return this.post('/v1/password', { old_password: oldP, new_password: newP }, true); },
+  async remove(password) {
+    const js = await this.post('/v1/account/delete', { password }, true);
+    store.set('srvToken', ''); store.set('account', null); store.set('srvOn', false);
+    for (const t of await DB.all('trips')) if (t.sync === 'sent') { t.sync = 'deleted'; await DB.put('trips', t); }
+    return js.deleted_trips || 0;
+  },
+  /** Обновить имя и номер с сервера (и узнать, не вышли ли мы). */
+  async refresh() {
+    if (!SYNC.joined() || !SYNC.url() || !navigator.onLine) return;
+    try {
+      const r = await SYNC.call('GET', '/v1/me', null, true);
+      if (r.status === 200 && r.js.account) store.set('account', r.js.account);
+      else if (r.status === 401) this.forget();
+    } catch (e) { }
+  }
+};
+const validUrl = u => /^(https:\/\/[^\s/]+|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(u);
+
+/* ---------- экран: вход и регистрация ---------- */
+function screenAuth(mode) {
+  const reg = mode === 'reg', url = SYNC.url();
+  app.innerHTML = `${header('Swerv', reg ? 'Регистрация водителя' : 'Вход')}
+  <div class="seg sec" role="group" aria-label="Вход или регистрация"><button data-act="authmode" data-v="login" aria-pressed="${!reg}">Вход</button><button data-act="authmode" data-v="reg" aria-pressed="${reg}">Регистрация</button></div>
+  <form id="authf" class="sec" novalidate style="display:flex;flex-direction:column;gap:14px">
+    ${DEFAULT_SERVER ? '' : `<div class="field"><label for="asrv">Адрес сервера</label><input id="asrv" name="server" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${esc(url)}"></div>`}
+    ${reg ? `<div class="field"><label for="aname">Имя</label><input id="aname" name="name" autocomplete="name" placeholder="как к вам обращаться" maxlength="60"></div>` : ''}
+    <div class="field"><label for="aphone">Номер телефона</label><input id="aphone" name="username" type="tel" inputmode="tel" autocomplete="username tel" placeholder="091 23 45 67" value="${esc(reg ? '' : store.get('lastPhone', ''))}"></div>
+    <div class="field"><label for="apass">Пароль${reg ? ', не меньше 6 символов' : ''}</label><input id="apass" name="password" type="password" autocomplete="${reg ? 'new-password' : 'current-password'}" minlength="6"></div>
+    ${reg ? `<div class="field"><label for="ainv">Код приглашения</label><input id="ainv" name="invite" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="например, J2ALTVFN"></div>
+    <label class="check"><input type="checkbox" id="aagree"> <span>Согласен(на) отправлять мои поездки в общий прогноз Swerv</span></label>
+    <button class="link" type="button" data-act="consentshow" style="align-self:flex-start;padding:0">Что отправляется и как удалить</button>` : ''}
+    <p class="small" id="amsg" role="alert" style="color:var(--warn)"></p>
+    <button class="go" id="ago" type="submit"><span>${reg ? 'Зарегистрироваться' : 'Войти'}</span>${ICON.arrow}</button>
+  </form>
+  ${reg ? '' : '<button class="link" data-act="forgot">Забыли пароль?</button>'}
+  <div class="card sec"><p class="small muted">Войти нужно один раз: телефон запомнит вас, пока вы сами не нажмёте «Выйти» в Настройках.${navigator.standalone === false ? ' На iPhone открывайте Swerv со значка на экране «Домой», там вход хранится надёжнее, чем во вкладке Safari.' : ''}</p>
+  <button class="btn" data-act="authskip">Продолжить без входа</button>
+  <p class="small muted">Без аккаунта приложение работает как раньше: поездки остаются только на этом телефоне. Войти можно позже в Настройках.</p></div>`;
+  const msg = $('#amsg'), btn = $('#ago');
+  $('#authf').onsubmit = async e => {
+    e.preventDefault(); msg.textContent = '';
+    const srvIn = $('#asrv'), srv = srvIn ? srvIn.value.trim().replace(/\/+$/, '') : url;
+    if (!validUrl(srv)) { msg.textContent = 'Впишите адрес сервера, начиная с https://'; return; }
+    const phone = $('#aphone').value.trim(), pass = $('#apass').value;
+    if (!phone) { msg.textContent = 'Впишите номер телефона'; return; }
+    if (pass.length < 6) { msg.textContent = 'Пароль: не меньше 6 символов'; return; }
+    let f = null;
+    if (reg) {
+      f = { name: $('#aname').value.trim(), phone, password: pass, invite: $('#ainv').value.trim() };
+      if (f.name.length < 2) { msg.textContent = 'Впишите имя'; return; }
+      if (!$('#aagree').checked) { msg.textContent = 'Нужно согласие на отправку поездок'; return; }
+    }
+    if (srvIn) { store.set('srv', srv); store.set('modelAt', 0); }
+    btn.disabled = true;
+    try {
+      const js = reg ? await AUTH.register(f) : await AUTH.login(phone, pass);
+      toast((reg ? 'Готово, ' : 'С возвращением, ') + js.account.name);
+      SYNC.loadModel(true); SYNC.run();
+      go('main', true);
+    } catch (err) { msg.textContent = err.name === 'AbortError' ? 'Сервер не отвечает' : /fetch|network|load/i.test(err.message) ? 'Нет связи с сервером' : err.message; btn.disabled = false; }
+  };
+}
+ACTIONS.authmode = a => go(a.dataset.v === 'reg' ? 'auth-reg' : 'auth', true);
+ACTIONS.authskip = () => { store.set('authSkip', true); go('main', true); };
+ACTIONS.forgot = () => sheet(`<h2>Забыли пароль?</h2><p class="muted">Напишите тому, кто дал вам код приглашения. Он выдаст временный пароль, а потом его можно сменить в Настройках.</p><button class="btn" data-close>Понятно</button>`, (r, close) => { $('[data-close]', r).onclick = close; });
+ACTIONS.authopen = () => { store.set('authSkip', false); go('auth'); };
+ACTIONS.logout = () => confirmSheet('Выйти из аккаунта?', 'Телефон перестанет отправлять поездки. Поездки на сервере и на этом телефоне останутся, войти можно снова в любой момент.', 'Выйти', async () => { await AUTH.logout(); toast('Вы вышли'); showSync(); });
+ACTIONS.passchange = () => sheet(`<h2>Сменить пароль</h2>
+  <form id="pcf" style="display:flex;flex-direction:column;gap:12px"><input type="text" name="username" autocomplete="username" value="${esc((AUTH.account() || {}).phone || '')}" hidden>
+  <div class="field"><label for="pco">Старый пароль</label><input id="pco" type="password" autocomplete="current-password"></div>
+  <div class="field"><label for="pcn">Новый пароль, не меньше 6 символов</label><input id="pcn" type="password" autocomplete="new-password"></div>
+  <p class="small" id="pcm" style="color:var(--warn)"></p>
+  <div class="btns"><button class="btn" type="button" data-close>Отмена</button><button class="btn ink" type="submit">Сменить</button></div></form>`, (r, close) => {
+  $('[data-close]', r).onclick = close;
+  $('#pcf', r).onsubmit = async e => {
+    e.preventDefault();
+    if ($('#pcn', r).value.length < 6) { $('#pcm', r).textContent = 'Новый пароль: не меньше 6 символов'; return; }
+    try { await AUTH.password($('#pco', r).value, $('#pcn', r).value); close(); toast('Пароль сменён'); } catch (err) { $('#pcm', r).textContent = err.message; }
+  };
+});
+ACTIONS.accdelete = () => sheet(`<h2>Удалить аккаунт?</h2><p class="muted">Сервер удалит аккаунт и все поездки со всех ваших телефонов. Из общего прогноза они уйдут в течение нескольких минут. На этом телефоне поездки останутся. Отменить нельзя.</p>
+  <form id="adf" style="display:flex;flex-direction:column;gap:12px"><div class="field"><label for="adp">Пароль</label><input id="adp" type="password" autocomplete="current-password"></div>
+  <p class="small" id="adm" style="color:var(--warn)"></p>
+  <div class="btns"><button class="btn" type="button" data-close>Нет</button><button class="btn danger" type="submit">Удалить</button></div></form>`, (r, close) => {
+  $('[data-close]', r).onclick = close;
+  $('#adf', r).onsubmit = async e => {
+    e.preventDefault();
+    try { const n = await AUTH.remove($('#adp', r).value); close(); toast('Аккаунт удалён, поездок с сервера: ' + n); showSync(); } catch (err) { $('#adm', r).textContent = err.message; }
+  };
+});
+
+
 /* ---------- экран: согласие ---------- */
 function screenConsent() {
   app.innerHTML = `${header('Тест пробок · Ереван', 'Перед первой поездкой')}
   <div class="sec"><div class="label">Что записывает приложение</div>
   <p>Во время поездки, которую вы начали сами, приложение записывает GPS-трек: координаты, скорость, курс, точность и время. Ещё оно сохраняет время в пути по Яндексу, которое вы вводите, и ваши отметки в пути (авария, перекрытие, остановка).</p>
   <p>Вне поездок ничего не записывается. Данные хранятся только на этом телефоне, пока вы сами не выгрузите их кнопкой «Экспорт».</p>
-  <p>Отправлять поездки в общий прогноз Swerv можно отдельно, по коду приглашения в Настройках. Перед этим приложение покажет, что именно уходит на сервер, и спросит ещё раз.</p></div>
+  <p>Поездки уходят в общий прогноз Swerv, только если вы вошли в аккаунт и согласились на это при регистрации. Без входа всё остаётся на телефоне.</p></div>
   <div class="card sec"><div class="label">Номер машины в данных</div><div class="num" style="font-family:var(--display);font-size:22px;font-weight:600">${esc(carId())}</div><p class="small muted">Стоит вместо вашего имени.</p></div>
   <label class="check"><input type="checkbox" id="agree"> Я согласен(на) на запись моих тестовых поездок</label>
   <button class="go" id="cgo" disabled><span>Продолжить</span>${ICON.arrow}</button>`;
@@ -961,34 +1091,38 @@ function serverConsentHtml() {
   <p class="small">Участие добровольное. Без него приложение работает как раньше, все поездки остаются только на этом телефоне.</p>
   <div class="label">Что отправляется на сервер</div>
   <p class="small">После каждой поездки, которую вы закончили после подключения: GPS-точки пути (координаты, скорость, точность, время), время начала и конца, наш прогноз и время Яндекса на старте, погода и тип дня, отметки в пути (только вид отметки и время), номер машины ${esc(carId())} вместо имени.</p>
+  <div class="label">Аккаунт</div>
+  <p class="small">Для входа сервер хранит ваше имя, номер телефона и пароль (только в зашифрованном виде, прочитать его нельзя). Имя и номер видит только владелец сервера: они нужны, чтобы вы могли войти с другого телефона и чтобы начислять баллы. В поездках и в общем прогнозе стоит номер машины, а не имя.</p>
   <div class="label">Что не отправляется</div>
-  <p class="small">Первые и последние 200 м пути и 200 м вокруг финиша, чтобы не было видно, где вы живёте и работаете. Названия маршрутов. Имя, телефон, контакты. Поездки до подключения и демо-поездки. Вне поездок приложение GPS не пишет вообще.</p>
+  <p class="small">Первые и последние 200 м пути и 200 м вокруг финиша, чтобы не было видно, где вы живёте и работаете. Названия маршрутов. Контакты. Поездки до входа и демо-поездки. Вне поездок приложение GPS не пишет вообще.</p>
   <div class="label">Зачем</div>
   <p class="small">Чтобы прогноз учился на поездках всех машин сразу: сколько едут по каждому участку улицы в этот час и в такой день. Всем телефонам сервер отдаёт только общие скорости по участкам и общий счёт против Яндекса, без треков и номеров машин.</p>
   <div class="label">Как отказаться и удалить</div>
-  <p class="small">Настройки → «Общий прогноз»: выключите «Отправлять поездки», и новые поездки останутся на телефоне. Кнопка «Удалить мои данные с сервера» удаляет все ваши поездки с сервера и отключает телефон; из общего прогноза они уходят в течение нескольких минут. Ваши поездки хранятся на сервере, пока вы их не удалите.</p>
+  <p class="small">Настройки → «Аккаунт и общий прогноз»: выключите «Отправлять поездки», и новые поездки останутся на телефоне. Кнопка «Удалить аккаунт и поездки с сервера» удаляет аккаунт и все ваши поездки со всех телефонов; из общего прогноза они уходят в течение нескольких минут. Ваши поездки хранятся на сервере, пока вы их не удалите.</p>
   <label class="check"><input type="checkbox" id="sagree"> Согласен(на) отправлять мои поездки на сервер Swerv на этих условиях</label>`;
 }
 function showSync() {
   const el = $('#sync'); if (!el) return;
   const url = SYNC.url();
   if (!SYNC.joined()) {
-    el.innerHTML = `<div class="field"><label for="srv">Адрес сервера</label><input id="srv" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${esc(url)}"></div>
-    <div class="field"><label for="inv">Код приглашения</label><input id="inv" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="например, J2ALTVFN"></div>
-    <button class="btn ink" data-act="join">Подключиться</button><p class="small" id="joinmsg"></p>
-    <p class="small muted">${SYNC.shared ? 'Общий прогноз уже работает: ' + SYNC.shared.shared.trips + ' ' + plural(SYNC.shared.shared.trips, 'поездка', 'поездки', 'поездок') + ' ' + SYNC.shared.shared.cars + ' ' + plural(SYNC.shared.shared.cars, 'машины', 'машин', 'машин') + '. ' : ''}С кодом приглашения ваши поездки тоже будут учить общий прогноз. Перед подключением покажем, что именно отправляется.</p>`;
-    $('#srv').onchange = e => { store.set('srv', e.target.value.trim()); store.set('modelAt', 0); SYNC.loadModel(true); };
+    el.innerHTML = `<p class="small">Войдите или зарегистрируйтесь, чтобы ваши поездки учили общий прогноз. Без входа приложение работает как раньше.</p>
+    <button class="btn ink" data-act="authopen">Войти или зарегистрироваться</button>
+    <p class="small muted">${SYNC.shared ? 'Общий прогноз уже работает: ' + SYNC.shared.shared.trips + ' ' + plural(SYNC.shared.shared.trips, 'поездка', 'поездки', 'поездок') + ' ' + SYNC.shared.shared.cars + ' ' + plural(SYNC.shared.shared.cars, 'машины', 'машин', 'машин') + '.' : ''}</p>`;
     return;
   }
   DB.all('trips').then(async all => {
     const sent = all.filter(t => t.sync === 'sent').length, rej = all.filter(t => /^rejected/.test(t.sync || '')).length, q = (await SYNC.pending()).length;
     if (!el.isConnected) return;
-    el.innerHTML = `<div class="kv"><div><span>Сервер</span><span>${esc(url.replace(/^https?:\/\//, ''))}</span></div><div><span>Отправлено</span><span class="num">${sent}${rej ? ', не принято ' + rej : ''}</span></div><div><span>Ждут отправки</span><span class="num">${q}</span></div>
+    const acc = AUTH.account();
+    el.innerHTML = `${acc ? `<div class="card"><div class="t1" style="font-weight:600">${esc(acc.name)}</div><div class="small muted num">${esc(acc.phone)} · ${esc(acc.car_id || carId())}</div></div>` : '<p class="small muted">Телефон подключён кодом приглашения, без аккаунта. Создайте аккаунт, чтобы входить с другого телефона и получать баллы.</p>'}
+    <div class="kv"><div><span>Сервер</span><span>${esc(url.replace(/^https?:\/\//, ''))}</span></div><div><span>Отправлено</span><span class="num">${sent}${rej ? ', не принято ' + rej : ''}</span></div><div><span>Ждут отправки</span><span class="num">${q}</span></div>
       <div><span>Общий прогноз</span><span>${SYNC.shared ? SYNC.shared.shared.trips + ' ' + plural(SYNC.shared.shared.trips, 'поездка', 'поездки', 'поездок') + ', машин: ' + SYNC.shared.shared.cars : 'ещё не скачан'}</span></div></div>
     ${SYNC.lastError ? `<p class="small" style="color:var(--warn)">Последняя попытка: ${esc(SYNC.lastError)}</p>` : ''}
     <label class="check"><input type="checkbox" id="srvon" ${store.get('srvOn', true) ? 'checked' : ''}> Отправлять поездки</label>
     <div class="btns"><button class="btn" data-act="syncnow">Отправить сейчас</button><button class="btn" data-act="consentshow">Что отправляется</button></div>
-    <button class="btn danger" data-act="leave">Удалить мои данные с сервера</button>`;
+    ${acc ? `<div class="btns"><button class="btn" data-act="passchange">Сменить пароль</button><button class="btn" data-act="logout">Выйти</button></div>
+    <button class="btn danger" data-act="accdelete">Удалить аккаунт и поездки с сервера</button>` : `<button class="btn ink" data-act="authopen">Создать аккаунт или войти</button>
+    <button class="btn danger" data-act="leave">Удалить мои данные с сервера</button>`}`;
     $('#srvon', el).onchange = e => { store.set('srvOn', e.target.checked); toast(e.target.checked ? 'Поездки снова отправляются' : 'Новые поездки останутся на телефоне'); if (e.target.checked) SYNC.run(); };
   });
 }
@@ -1193,7 +1327,7 @@ function screenSettings() {
   <div class="sec"><div class="label">Точки GPS</div><div class="seg" role="group" aria-label="Как часто записывать GPS">${[1, 2, 5].map(v => `<button data-act="iv" data-v="${v}" aria-pressed="${v === iv}">раз в ${v} с</button>`).join('')}</div>
   <p class="small muted">Раз в секунду точнее всего для пробок. iPhone сам решает, как часто отдавать точки браузеру, обычно около раза в секунду в движении.</p></div>
   <div class="sec"><div class="label">Оформление</div><div class="seg" role="group" aria-label="Тема">${[['auto', 'Как в iPhone'], ['dark', 'Тёмная'], ['light', 'Светлая']].map(([k, n]) => `<button data-act="th" data-v="${k}" aria-pressed="${k === th}">${n}</button>`).join('')}</div></div>
-  <div class="sec"><div class="label">Общий прогноз</div><div id="sync"></div></div>
+  <div class="sec"><div class="label">Аккаунт и общий прогноз</div><div id="sync"></div></div>
   <div class="sec"><div class="label">Время Яндекса само</div>
   <div class="field"><label for="yakey">Ключ Яндекса</label><input id="yakey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ключ из кабинета разработчика Яндекса" value="${esc(store.get('yaKey', ''))}"></div>
   <button class="btn" data-act="yatest">Проверить ключ</button><p class="small" id="yatest"></p>
@@ -1327,6 +1461,7 @@ mq.addEventListener && mq.addEventListener('change', applyTheme);
   // Внутри окна Claude (предпросмотр) GPS не работает: включаем демо и пример данных.
   let framed = false; try { framed = window.top !== window; } catch (e) { framed = true; }
   if (framed && store.get('demo') == null) store.set('demo', true);
+  if (framed && store.get('authSkip') == null && !SYNC.joined()) store.set('authSkip', true);
   await DB.open();
   if (framed && store.get('consent', false) && !(await DB.all('routes')).length) await waitCity().then(makeSample).catch(() => { });
   await loadRoutes();
@@ -1334,6 +1469,7 @@ mq.addEventListener && mq.addEventListener('change', applyTheme);
   render();
   SYNC.loadModel().then(m => { if (m && SCREEN === 'main') updateMainEta(); });
   SYNC.run(); setInterval(() => SYNC.run(), 300000);
+  AUTH.refresh();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
   setInterval(() => { if (SCREEN === 'main') { const g = $('#gps'); if (g) g.innerHTML = gpsLine(); } }, 5000);
   document.fonts && document.fonts.ready.then(() => CityMapView.redrawAll());
