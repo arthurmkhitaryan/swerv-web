@@ -544,7 +544,7 @@ const validUrl = u => /^(https:\/\/[^\s/]+|http:\/\/(localhost|127\.0\.0\.1)[:/]
 function screenAuth(mode) {
   const reg = mode === 'reg', url = SYNC.url();
   app.innerHTML = `${header('Swerv', reg ? 'Регистрация водителя' : 'Вход')}
-  <div class="seg sec" role="group" aria-label="Вход или регистрация"><button data-act="authmode" data-v="login" aria-pressed="${!reg}">Вход</button><button data-act="authmode" data-v="reg" aria-pressed="${reg}">Регистрация</button></div>
+  <div class="sec"><div class="seg" role="group" aria-label="Вход или регистрация"><button data-act="authmode" data-v="login" aria-pressed="${!reg}">Вход</button><button data-act="authmode" data-v="reg" aria-pressed="${reg}">Регистрация</button></div></div>
   <form id="authf" class="sec" novalidate style="display:flex;flex-direction:column;gap:14px">
     ${DEFAULT_SERVER ? '' : `<div class="field"><label for="asrv">Адрес сервера</label><input id="asrv" name="server" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${esc(url)}"></div>`}
     ${reg ? `<div class="field"><label for="aname">Имя</label><input id="aname" name="name" autocomplete="name" placeholder="как к вам обращаться" maxlength="60"></div>` : ''}
@@ -558,7 +558,7 @@ function screenAuth(mode) {
   </form>
   ${reg ? '' : '<button class="link" data-act="forgot">Забыли пароль?</button>'}
   <div class="card sec"><p class="small muted">Войти нужно один раз: телефон запомнит вас, пока вы сами не нажмёте «Выйти» в Настройках.${navigator.standalone === false ? ' На iPhone открывайте Swerv со значка на экране «Домой», там вход хранится надёжнее, чем во вкладке Safari.' : ''}</p>
-  <button class="btn" data-act="authskip">Продолжить без входа</button>
+  <button class="btn" data-act="authskip" style="flex:none">Продолжить без входа</button>
   <p class="small muted">Без аккаунта приложение работает как раньше: поездки остаются только на этом телефоне. Войти можно позже в Настройках.</p></div>`;
   const msg = $('#amsg'), btn = $('#ago');
   $('#authf').onsubmit = async e => {
