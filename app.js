@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const F = T.fmt;
 const app = $('#app');
-const VERSION = '0.8-web';
+const VERSION = '0.9-web';
 
 /* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
 const mem = {};
@@ -378,6 +378,7 @@ async function render() {
   if (SCREEN === 'history') return screenHistory();
   if (SCREEN === 'settings') return screenSettings();
   if (SCREEN === 'score') return screenScore();
+  if (SCREEN === 'points') return screenPoints();
   SCREEN = 'main'; return screenMain();
 }
 app.addEventListener('click', e => {
@@ -444,6 +445,7 @@ const SYNC = {
         if (r.status === 401 || r.status === 403) { this.lastError = r.js && r.js.message || 'сервер не узнал телефон'; if (r.status === 401) AUTH.forget(); break; }
         if (r.status === 429 || r.status >= 500) { this.lastError = r.js && r.js.message || 'сервер занят'; break; }
         t.sync = r.status === 200 || r.status === 201 ? 'sent' : 'rejected:' + (r.js && r.js.error || r.status);
+        if (r.js && r.js.points) { t.points = r.js.points; PTS.last = null; }
         t.syncAt = Date.now(); await DB.put('trips', t);
         this.lastError = null;
       }
@@ -509,7 +511,8 @@ const AUTH = {
     return r.js;
   },
   async register(f) {
-    const js = await this.post('/v1/register', { name: f.name, phone: f.phone, password: f.password, invite: f.invite, consent: CONSENT_V, car_id: carId(), platform: 'web', app_version: VERSION }, SYNC.joined());
+    const js = await this.post('/v1/register', { name: f.name, phone: f.phone, password: f.password, invite: f.invite, consent: CONSENT_V, car_id: carId(), platform: 'web', app_version: VERSION,
+      role: f.role, plate: f.role === 'driver' ? f.plate : undefined, ref_phone: f.ref || undefined }, SYNC.joined());
     this.save(js); return js;
   },
   async login(phone, password) {
@@ -543,14 +546,18 @@ const validUrl = u => /^(https:\/\/[^\s/]+|http:\/\/(localhost|127\.0\.0\.1)[:/]
 /* ---------- экран: вход и регистрация ---------- */
 function screenAuth(mode) {
   const reg = mode === 'reg', url = SYNC.url();
-  app.innerHTML = `${header('Swerv', reg ? 'Регистрация водителя' : 'Вход')}
+  app.innerHTML = `${header('Swerv', reg ? 'Регистрация' : 'Вход')}
   <div class="sec"><div class="seg" role="group" aria-label="Вход или регистрация"><button data-act="authmode" data-v="login" aria-pressed="${!reg}">Вход</button><button data-act="authmode" data-v="reg" aria-pressed="${reg}">Регистрация</button></div></div>
   <form id="authf" class="sec" novalidate style="display:flex;flex-direction:column;gap:14px">
     ${DEFAULT_SERVER ? '' : `<div class="field"><label for="asrv">Адрес сервера</label><input id="asrv" name="server" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${esc(url)}"></div>`}
+    ${reg ? `<div class="field"><span class="label" id="arolel">Кто вы</span><div class="seg" role="group" aria-labelledby="arolel" id="arole"><button type="button" data-role="driver" aria-pressed="false">Я таксист</button><button type="button" data-role="client" aria-pressed="false">Я клиент</button></div>
+      <p class="small muted" id="arolenote">Таксист получает баллы за каждый км с включённым Swerv. Клиент получает баллы за поездки вместе с таксистом Swerv.</p></div>` : ''}
     ${reg ? `<div class="field"><label for="aname">Имя</label><input id="aname" name="name" autocomplete="name" placeholder="как к вам обращаться" maxlength="60"></div>` : ''}
     <div class="field"><label for="aphone">Номер телефона</label><input id="aphone" name="username" type="tel" inputmode="tel" autocomplete="username tel" placeholder="091 23 45 67" value="${esc(reg ? '' : store.get('lastPhone', ''))}"></div>
     <div class="field"><label for="apass">Пароль${reg ? ', не меньше 6 символов' : ''}</label><input id="apass" name="password" type="password" autocomplete="${reg ? 'new-password' : 'current-password'}" minlength="6"></div>
-    ${reg ? `<div class="field"><label for="ainv">Код приглашения</label><input id="ainv" name="invite" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="например, J2ALTVFN"></div>
+    ${reg ? `<div id="adriver" hidden style="display:flex;flex-direction:column;gap:14px"><div class="field"><label for="aplate">Номер машины</label><input id="aplate" name="plate" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="35 OS 123" maxlength="12"></div>
+    <div class="field"><label for="aref">Кто вас позвал, если таксист Swerv (его номер телефона, можно пусто)</label><input id="aref" name="ref" type="tel" inputmode="tel" autocomplete="off" placeholder="091 23 45 67"></div></div>
+    <div class="field"><label for="ainv">Код приглашения</label><input id="ainv" name="invite" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="например, J2ALTVFN"></div>
     <label class="check"><input type="checkbox" id="aagree"> <span>Согласен(на) отправлять мои поездки в общий прогноз Swerv</span></label>
     <button class="link" type="button" data-act="consentshow" style="align-self:flex-start;padding:0">Что отправляется и как удалить</button>` : ''}
     <p class="small" id="amsg" role="alert" style="color:var(--warn)"></p>
@@ -561,6 +568,13 @@ function screenAuth(mode) {
   <button class="btn" data-act="authskip" style="flex:none">Продолжить без входа</button>
   <p class="small muted">Без аккаунта приложение работает как раньше: поездки остаются только на этом телефоне. Войти можно позже в Настройках.</p></div>`;
   const msg = $('#amsg'), btn = $('#ago');
+  let role = null;
+  if (reg) $('#arole').onclick = e => {
+    const b = e.target.closest('[data-role]'); if (!b) return;
+    role = b.dataset.role;
+    for (const x of $('#arole').children) x.setAttribute('aria-pressed', x === b);
+    const dr = $('#adriver'); dr.hidden = role !== 'driver'; dr.style.display = role === 'driver' ? 'flex' : 'none';
+  };
   $('#authf').onsubmit = async e => {
     e.preventDefault(); msg.textContent = '';
     const srvIn = $('#asrv'), srv = srvIn ? srvIn.value.trim().replace(/\/+$/, '') : url;
@@ -570,9 +584,11 @@ function screenAuth(mode) {
     if (pass.length < 6) { msg.textContent = 'Пароль: не меньше 6 символов'; return; }
     let f = null;
     if (reg) {
-      f = { name: $('#aname').value.trim(), phone, password: pass, invite: $('#ainv').value.trim() };
+      f = { name: $('#aname').value.trim(), phone, password: pass, invite: $('#ainv').value.trim(), role, plate: $('#aplate').value.trim(), ref: $('#aref').value.trim() };
       if (f.name.length < 2) { msg.textContent = 'Впишите имя'; return; }
       if (!$('#aagree').checked) { msg.textContent = 'Нужно согласие на отправку поездок'; return; }
+      if (!role) { msg.textContent = 'Выберите: таксист или клиент'; return; }
+      if (role === 'driver' && f.plate.replace(/[\s-]/g, '').length < 5) { msg.textContent = 'Впишите номер машины, например 35 OS 123'; return; }
     }
     if (srvIn) { store.set('srv', srv); store.set('modelAt', 0); }
     btn.disabled = true;
@@ -781,7 +797,7 @@ async function screenMain() {
   </div>
   <div class="sec"><button class="go" data-act="start" ${sel ? '' : 'disabled'}><span>Начать поездку</span>${ICON.arrow}</button>
   <p class="small muted">Нажмите в момент выезда. Поездка закончится сама в радиусе финиша. Экран должен оставаться включённым, а приложение открытым: так Safari продолжает писать GPS.</p></div>
-  <div class="rows"><button class="row" data-act="score"><span class="grow"><span class="t1">Табло точности</span><span class="t2">Swerv против Яндекса${SYNC.url() ? ': мои поездки и все машины' : ' по моим поездкам'}</span></span>${ICON.chev}</button><button class="row" data-act="history"><span class="grow"><span class="t1">История и экспорт</span><span class="t2 num">${sc ? 'Средняя ошибка: наш ' + F.dec1(sc.maeOur) + ' мин · Яндекс ' + F.dec1(sc.maeYa) + ' мин · ' + sc.n + ' ' + plural(sc.n, 'поездка', 'поездки', 'поездок') : trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' записано'}</span></span>${ICON.chev}</button></div>
+  <div class="rows">${AUTH.account() ? `<button class="row" data-act="points"><span class="grow"><span class="t1">Баллы${PTS.last ? ': <span class="num">' + nf(PTS.last.balance) + '</span>' : ''}</span><span class="t2">${AUTH.account().role === 'client' ? 'За поездки с таксистами Swerv' : 'За километры с Swerv · рейтинг таксистов'}</span></span>${ICON.chev}</button>` : ''}<button class="row" data-act="score"><span class="grow"><span class="t1">Табло точности</span><span class="t2">Swerv против Яндекса${SYNC.url() ? ': мои поездки и все машины' : ' по моим поездкам'}</span></span>${ICON.chev}</button><button class="row" data-act="history"><span class="grow"><span class="t1">История и экспорт</span><span class="t2 num">${sc ? 'Средняя ошибка: наш ' + F.dec1(sc.maeOur) + ' мин · Яндекс ' + F.dec1(sc.maeYa) + ' мин · ' + sc.n + ' ' + plural(sc.n, 'поездка', 'поездки', 'поездок') : trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' записано'}</span></span>${ICON.chev}</button></div>
   <p class="foot">${SYNC.on() ? 'Поездки отправляются в общий прогноз' : 'Данные хранятся только на этом телефоне'} · версия ${VERSION}</p>`;
   const ya = $('#ya'); ya.value = store.get('ya', '') || '';
   ya.oninput = () => { store.set('ya', ya.value.replace(/\D/g, '')); YA.typed = true; };
@@ -1053,7 +1069,7 @@ async function screenSummary(id) {
   </div>
   ${verdict}
   ${our != null && !t.demo ? `<button class="btn" data-act="sharecard" data-id="${t.id}">Поделиться: ${esc(shareText(t))}</button>` : ''}
-  ${t.sync === 'sent' ? '<p class="small muted">Отправлена в общий прогноз</p>' : ''}
+  ${t.sync === 'sent' ? `<p class="small muted">Отправлена в общий прогноз${t.points ? ' · ' + (t.points.status === 'wait' ? 'баллы, когда придёт поездка таксиста Swerv' : t.points.status === 'hold' ? 'баллы на проверке' : '+' + nf(t.points.amount) + ' ' + plural(t.points.amount, 'балл', 'балла', 'баллов')) : ''}</p>` : ''}
   ${t.p90S != null ? `<p class="small muted">Наш интервал «не дольше ${F.minutes(t.p90S)}»: ${fact <= t.p90S ? 'уложились' : 'не уложились'}</p>` : ''}
   ${t.method ? `<p class="small muted">Основа нашего прогноза: ${esc(t.method)}</p>` : ''}
   <div class="sec"><div class="label">Маршрут и пробки</div>
@@ -1114,7 +1130,8 @@ function showSync() {
     const sent = all.filter(t => t.sync === 'sent').length, rej = all.filter(t => /^rejected/.test(t.sync || '')).length, q = (await SYNC.pending()).length;
     if (!el.isConnected) return;
     const acc = AUTH.account();
-    el.innerHTML = `${acc ? `<div class="card"><div class="t1" style="font-weight:600">${esc(acc.name)}</div><div class="small muted num">${esc(acc.phone)} · ${esc(acc.car_id || carId())}</div></div>` : '<p class="small muted">Телефон подключён кодом приглашения, без аккаунта. Создайте аккаунт, чтобы входить с другого телефона и получать баллы.</p>'}
+    el.innerHTML = `${acc ? `<div class="card"><div class="t1" style="font-weight:600">${esc(acc.name)}</div><div class="small muted num">${esc(acc.phone)} · ${acc.role === 'client' ? 'клиент' : 'таксист' + (acc.plate ? ' · ' + esc(acc.plate) : '')}</div></div>
+    <button class="row" data-act="points"><span class="grow"><span class="t1">Баллы и рейтинг</span><span class="t2">${acc.role === 'client' ? 'за поездки с таксистами Swerv' : 'за километры и бонусы'}</span></span>${ICON.chev}</button>` : '<p class="small muted">Телефон подключён кодом приглашения, без аккаунта. Создайте аккаунт, чтобы входить с другого телефона и получать баллы.</p>'}
     <div class="kv"><div><span>Сервер</span><span>${esc(url.replace(/^https?:\/\//, ''))}</span></div><div><span>Отправлено</span><span class="num">${sent}${rej ? ', не принято ' + rej : ''}</span></div><div><span>Ждут отправки</span><span class="num">${q}</span></div>
       <div><span>Общий прогноз</span><span>${SYNC.shared ? SYNC.shared.shared.trips + ' ' + plural(SYNC.shared.shared.trips, 'поездка', 'поездки', 'поездок') + ', машин: ' + SYNC.shared.shared.cars : 'ещё не скачан'}</span></div></div>
     ${SYNC.lastError ? `<p class="small" style="color:var(--warn)">Последняя попытка: ${esc(SYNC.lastError)}</p>` : ''}
@@ -1146,6 +1163,76 @@ ACTIONS.leave = () => confirmSheet('Удалить мои данные с сер
   try { const n = await SYNC.leave(); toast('С сервера удалено поездок: ' + n); } catch (e) { toast('Не получилось: ' + e.message); }
   showSync();
 }, true);
+
+/* ---------- 0.9: баллы и рейтинг ----------
+   Баллы считает сервер (документ «Система баллов Swerv»): таксист — за километры с включённым Swerv, клиент — за поездки,
+   которые совпали с поездкой таксиста Swerv. Деньгами не выплачиваются и пока ни на что не меняются. */
+const nf = n => Math.round(n || 0).toLocaleString('ru-RU');
+const PTS = {
+  last: store.get('ptsLast', null), tab: 'week',
+  async load() {
+    const r = await SYNC.call('GET', '/v1/points', null, true);
+    if (r.status === 401) AUTH.forget();
+    if (r.status !== 200) throw new Error(r.js && r.js.message || 'Сервер ответил ' + r.status);
+    this.last = r.js; store.set('ptsLast', { balance: r.js.balance, at: Date.now() }); return r.js;
+  },
+  async rating(period) { const r = await SYNC.call('GET', '/v1/rating?period=' + period, null, true); if (r.status !== 200) throw new Error(r.js && r.js.message || 'Сервер ответил ' + r.status); return r.js; }
+};
+const KIND = { trip: 'Поездка', week: 'Активная неделя', pioneer: 'Первый участник', first_ride: 'Первые 100 пассажиров', referral: 'Приведённый таксист', expire: 'Сгорели', adjust: 'Поправка' };
+const STATUS = { hold: 'на проверке', wait: 'ждёт таксиста Swerv' };
+async function screenPoints() {
+  const acc = AUTH.account();
+  if (!acc) { go('main', true); return; }
+  const driver = acc.role !== 'client';
+  app.innerHTML = `${header('Баллы', driver ? 'Таксист' + (acc.plate ? ' · ' + esc(acc.plate) : '') : 'Клиент', { back: true })}<div id="pts"><p class="small muted">Загружаем…</p></div>`;
+  let s;
+  try { s = await PTS.load(); } catch (e) {
+    if (SCREEN !== 'points') return;
+    $('#pts').innerHTML = `<div class="card sec"><p class="small muted">${/fetch|network|load|abort/i.test(e.message) ? 'Нет связи с сервером. Баллы появятся, когда телефон будет в сети.' : esc(e.message)}</p></div>`; return;
+  }
+  if (SCREEN !== 'points') return;
+  const r = s.rules;
+  $('#pts').innerHTML = `<div class="card sec"><div class="score2"><div><span class="small muted">Баланс</span><b class="num">${nf(s.balance)}</b></div>
+    <div><span class="small muted">${driver ? 'Место за неделю' : 'За неделю'}</span><b class="num">${driver ? (s.place_week ? s.place_week + ' из ' + s.drivers : '—') : nf(s.week)}</b></div></div>
+    <div class="kv"><div><span>Сегодня</span><span>${nf(s.today)}</span></div><div><span>За неделю</span><span>${nf(s.week)}${driver ? ' · ' + String(s.km_week).replace('.', ',') + ' км' : ''}</span></div>
+    ${s.on_hold ? `<div><span>На проверке</span><span>${nf(s.on_hold)}</span></div>` : ''}${s.pioneer ? `<div><span>Первый участник</span><span>+25% до ${new Date(s.pioneer_until).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })}</span></div>` : ''}</div></div>
+  <div class="note"><div>${esc(s.text)}</div></div>
+  <div class="sec"><div class="label">Как начисляются</div>
+    ${driver ? `<p class="small">${r.driver_km} баллов за км с включённым Swerv, ${r.driver_peak_km} в час пик (${esc(r.peak)}). Не больше ${nf(r.driver_day_cap)} в день. Поездка от 1 км и 3 минут; повторные круги по тем же улицам за час не считаются.</p>
+    <p class="small">Бонусы: +${nf(r.week_bonus)} за неделю, где ${r.week_days}+ дней с поездками и ${r.week_km}+ км; первым 20 таксистам +5 000 после 50 км и +25% на 3 месяца; +3 000, если приведённый вами таксист проедет 300 км.</p>`
+    : `<p class="small">${r.client_km} балла за км, если в это время по той же дороге ехал таксист Swerv: включите запись поездки, когда сядете в машину. Не больше ${nf(r.client_day_cap)} в день и 2 поездок в день с одним таксистом. Первым 100 клиентам +1 000 после 3 таких поездок.</p>`}
+    <p class="small muted">Баллы сгорают, если 12 месяцев не ездить со Swerv. Подозрительные поездки замораживаются до проверки.</p></div>
+  <div class="sec"><div class="label">Последние начисления</div><div class="kv">${s.recent.length ? s.recent.slice(0, 15).map(p => `<div><span>${esc(KIND[p.kind] || p.kind)}${p.km ? ' · ' + String(p.km).replace('.', ',') + ' км' : ''}<br><span class="small muted">${esc(p.day)}${p.status !== 'ok' ? ' · ' + esc(STATUS[p.status] || p.status) : ''}${p.note && p.status === 'ok' && p.kind === 'trip' ? ' · ' + esc(p.note) : ''}</span></span><span>${p.amount > 0 ? '+' : ''}${nf(p.amount)}</span></div>`).join('') : '<div><span class="muted">Пока ничего. Баллы появятся после первой поездки с отправкой на сервер.</span><span></span></div>'}</div></div>
+  <div class="sec"><div class="label">Рейтинг таксистов</div>
+    <div class="seg" role="group" aria-label="Период"><button data-act="ptstab" data-v="week" aria-pressed="${PTS.tab === 'week'}">Неделя</button><button data-act="ptstab" data-v="all" aria-pressed="${PTS.tab === 'all'}">Всё время</button></div>
+    <div id="rating" class="kv"><div><span class="muted">Загружаем…</span><span></span></div></div>
+    ${driver ? `<button class="btn" data-act="nick" style="flex:none">В рейтинге: ${esc(acc.nick || String(acc.name).split(' ')[0])} · изменить</button>` : ''}</div>`;
+  showRating();
+}
+async function showRating() {
+  const el = $('#rating'); if (!el) return;
+  try {
+    const rt = await PTS.rating(PTS.tab); if (!el.isConnected) return;
+    el.innerHTML = rt.rows.length ? rt.rows.slice(0, 20).map(x => `<div${x.me ? ' style="font-weight:600"' : ''}><span>${x.place}. ${esc(x.name)}${x.pioneer ? '<span class="badge">первый участник</span>' : ''}${x.me ? ' · вы' : ''}</span><span>${nf(x.points)}</span></div>`).join('')
+      + (rt.me && rt.me.place > 20 ? `<div style="font-weight:600"><span>${rt.me.place}. ${esc(rt.me.name)} · вы</span><span>${nf(rt.me.points)}</span></div>` : '')
+      : '<div><span class="muted">Пока никто не набрал баллов' + (PTS.tab === 'week' ? ' на этой неделе' : '') + '.</span><span></span></div>';
+  } catch (e) { if (el.isConnected) el.innerHTML = '<div><span class="muted">Рейтинг сейчас не загрузился.</span><span></span></div>'; }
+}
+ACTIONS.points = () => go('points');
+ACTIONS.ptstab = a => { PTS.tab = a.dataset.v; for (const b of a.parentNode.children) b.setAttribute('aria-pressed', b === a); showRating(); };
+ACTIONS.nick = () => {
+  const acc = AUTH.account() || {};
+  sheet(`<h2>Как показывать вас в рейтинге</h2><p class="muted">Другие видят только это имя и баллы, без номера телефона. Пусто — первое слово вашего имени.</p>
+  <form id="nkf" style="display:flex;flex-direction:column;gap:12px"><div class="field"><label for="nkn">Имя или ник</label><input id="nkn" maxlength="24" value="${esc(acc.nick || '')}" placeholder="${esc(String(acc.name || '').split(' ')[0])}"></div>
+  <p class="small" id="nkm" style="color:var(--warn)"></p><div class="btns"><button class="btn" type="button" data-close>Отмена</button><button class="btn ink" type="submit">Сохранить</button></div></form>`, (root, close) => {
+    $('[data-close]', root).onclick = close;
+    $('#nkf', root).onsubmit = async e => {
+      e.preventDefault();
+      try { const js = await AUTH.post('/v1/account', { nick: $('#nkn', root).value.trim() }, true); store.set('account', js.account); close(); toast('Сохранено'); if (SCREEN === 'points') screenPoints(); }
+      catch (err) { $('#nkm', root).textContent = err.message; }
+    };
+  });
+};
 
 /** Табло точности: наш прогноз на старте против Яндекса, по своим поездкам и по всем машинам на сервере. */
 async function screenScore() {
