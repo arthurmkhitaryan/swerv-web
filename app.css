@@ -46,6 +46,7 @@ p{margin:0}
 .row[aria-checked=true] .radio::after{content:'';width:10px;height:10px;border-radius:50%;background:var(--accent)}
 .chev{color:var(--muted);flex:none}
 .btns{display:flex;gap:8px;flex-wrap:wrap}
+.sec>.btn,.card>.btn,#sync>.btn{flex:none}
 .btn{height:48px;padding:0 16px;border-radius:12px;border:1px solid var(--line);background:transparent;color:var(--ink);font:600 15px var(--text);cursor:pointer;flex:1;display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap}
 .btn.ink{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .btn.danger{color:var(--bad)}
