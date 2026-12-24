@@ -5,7 +5,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const F = T.fmt;
 const app = $('#app');
-const VERSION = '0.9-web';
+const VERSION = '0.10-web';
 
 /* ---------- настройки (localStorage, с запасным вариантом в памяти) ---------- */
 const mem = {};
@@ -172,7 +172,7 @@ const REC = {
   begin(t) {
     this.trip = t;
     const route = ROUTES.find(r => r.id === t.routeId);
-    this.live = { radius: route ? route.radius : 150, still: null, prevLat: NaN, prevLon: NaN, lastFix: null, distToDest: NaN, initialDist: t.startLat != null ? T.dist(t.startLat, t.startLon, t.destLat, t.destLon) : NaN, remainingS: t.etaS, arriveStreak: 0, arrive: null, lastEta: 0, lastSaved: 0 };
+    this.live = { radius: route ? route.radius : 150, moved: null, asked: false, still: null, prevLat: NaN, prevLon: NaN, lastFix: null, distToDest: NaN, initialDist: t.startLat != null ? T.dist(t.startLat, t.startLon, t.destLat, t.destLon) : NaN, remainingS: t.etaS, arriveStreak: 0, arrive: null, lastEta: 0, lastSaved: 0 };
     GPS.subs.add(this.onFix);
     clearInterval(this.timer); this.timer = setInterval(() => this.tick(), 1000);
     wakeLock(true);
@@ -207,6 +207,7 @@ const REC = {
     t.pointCount++;
     if (t.startLat == null) { t.startLat = f.lat; t.startLon = f.lon; }
     if (f.acc == null || f.acc <= 30) {
+      if (!l.moved || T.dist(l.moved.lat, l.moved.lon, f.lat, f.lon) > 200) l.moved = { lat: f.lat, lon: f.lon, t: f.t };
       if (isNaN(l.prevLat)) { l.prevLat = f.lat; l.prevLon = f.lon; }
       else { const d = T.dist(l.prevLat, l.prevLon, f.lat, f.lon); if (d >= 3 || (f.speed > 1)) { t.distanceM += d; l.prevLat = f.lat; l.prevLon = f.lon; } }
     }
@@ -230,6 +231,14 @@ const REC = {
   tick() {
     const t = this.trip, l = this.live; if (!t) return;
     const el = (clock.now() - t.startMs) / 1000;
+    // 0.10: поездку никто не остановил (22 декабря «Музыкальная школа» шла 13 часов). Далеко за прогнозом спросим,
+    // а через 3 часа или через полчаса после вопроса, если машина 30 минут не сдвинулась на 200 м, остановим сами.
+    if (!t.demo) {
+      const eta = Math.max(t.etaS || 0, (t.yandexMin || 0) * 60, 15 * 60), ask = Math.max(2 * eta, eta + 1800);
+      const still = (clock.now() - (l.moved ? l.moved.t : t.startMs)) / 1000;
+      if (el >= T.Learn.MAX_S || (el >= ask + 1800 && still >= 1800)) { this.finish('timeout'); return; }
+      if (!l.asked && el >= ask) { l.asked = true; toast('Вы ещё в пути? Если уже приехали, закончите поездку'); try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) { } }
+    }
     if (el - l.lastEta >= 60) {
       l.lastEta = el;
       l.remainingS = T.remaining(t.etaS, el, l.initialDist, l.distToDest);
@@ -255,14 +264,14 @@ const REC = {
     const end = reason === 'arrived' && l.arrive ? l.arrive : l.lastFix;
     t.endMs = reason === 'arrived' && l.arrive ? l.arrive.t : clock.now();
     t.endLat = end ? end.lat : null; t.endLon = end ? end.lon : null;
-    t.status = 'done'; t.endReason = reason; t.valid = reason !== 'cancelled';
+    t.status = 'done'; t.endReason = reason; t.valid = reason !== 'cancelled' && reason !== 'timeout';
     this.trip = t; await this.flush(); this.trip = null;
     store.set('active', 0);
     wakeLock(false);
     if (t.demo) { clock.normal(); GPS.drive = null; GPS.startDemo(); }
     go('summary-' + t.id, true);
     setTimeout(() => SYNC.run(), 1500);
-    toast(reason === 'arrived' ? 'Вы на финише, поездка записана' : reason === 'cancelled' ? 'Поездка отменена' : 'Поездка закончена');
+    toast(reason === 'arrived' ? 'Вы на финише, поездка записана' : reason === 'cancelled' ? 'Поездка отменена' : reason === 'timeout' ? 'Поездку никто не остановил: закончили сами, в сравнение она не идёт' : 'Поездка закончена');
     try { navigator.vibrate && navigator.vibrate(200); } catch (e) { }
   }
 };
@@ -276,13 +285,19 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 let lock = null;
+/** Экран не гаснет, пока идёт поездка (Screen Wake Lock: Safari на iOS 16.4+, Chrome на Android).
+ *  Браузер снимает блокировку, когда вкладка скрыта; при возврате берём снова (visibilitychange выше). */
 async function wakeLock(on) {
   try {
-    if (on && 'wakeLock' in navigator && !document.hidden) { lock = await navigator.wakeLock.request('screen'); WAKE = true; }
-    else if (!on && lock) { await lock.release(); lock = null; WAKE = false; }
-  } catch (e) { WAKE = false; }
+    if (on && 'wakeLock' in navigator && !document.hidden) {
+      if (lock && !lock.released) { WAKE = true; return; }
+      lock = await navigator.wakeLock.request('screen'); WAKE = true; WAKE_ERR = '';
+      lock.addEventListener('release', () => { WAKE = false; if (REC.trip && !document.hidden) setTimeout(() => wakeLock(true), 1000); });
+    } else if (!on && lock) { const l = lock; lock = null; WAKE = false; await l.release(); }
+    else if (on && !('wakeLock' in navigator)) { WAKE = false; WAKE_ERR = 'none'; }
+  } catch (e) { WAKE = false; WAKE_ERR = 'refused'; }
 }
-let WAKE = false;
+let WAKE = false, WAKE_ERR = '';
 
 /* ---------- данные для экранов ---------- */
 let ROUTES = [];
@@ -659,7 +674,8 @@ async function learnedModel() {
   const key = GPS.demo() + '|' + trips.length + '|' + (trips.length ? Math.max(...trips.map(t => t.endMs)) : 0) + '|' + extraHolidays().join(',') + '|' + (sh ? sh.id : '');
   if (PLAN.model && PLAN.modelKey === key) return PLAN.model;
   const list = [];
-  for (const t of trips) list.push({ startMs: t.startMs, durationS: T.durationS(t), destLat: t.destLat, destLon: t.destLon, model: t.model || null, weather: t.weather || null, points: await DB.byTrip('points', t.id) });
+  // 0.10: поездки дольше 3 часов не учат и улицы; паузы записи (gapS) не учат поправку.
+  for (const t of trips) if (T.durationS(t) <= T.Learn.MAX_S && t.endReason !== 'timeout') list.push({ startMs: t.startMs, durationS: T.durationS(t), destLat: t.destLat, destLon: t.destLon, model: t.model || null, weather: t.weather || null, gapS: t.gapS || 0, endReason: t.endReason, points: await DB.byTrip('points', t.id) });
   // Своя модель, поверх неё общая с сервера (если есть); без общей остаётся своя.
   PLAN.local = T.Learn.build(list, extraHolidays());
   PLAN.model = T.Learn.merge(PLAN.local, sh); PLAN.modelKey = key;
@@ -1022,7 +1038,9 @@ function updateTrip(force) {
     <div><span class="label">Яндекс</span><b class="num">${t.yandexMin != null ? t.yandexMin + ' мин' : '—'}</b><span class="small muted num">${t.yandexMin != null ? 'к ' + F.clock(t.startMs + t.yandexMin * 60000) : 'не введён'}</span></div>`;
   const fin = $('#fin');
   if (fin) fin.textContent = (isNaN(l.distToDest) ? 'До финиша: ждём GPS' : 'До финиша по прямой: ' + distWords(l.distToDest) + ' · автостоп в радиусе ' + l.radius + ' м') + ' · точек: ' + t.pointCount + (f ? ' · GPS ±' + Math.round(f.acc || 0) + ' м' : '');
-  const wl = $('#wl'); if (wl) wl.textContent = WAKE ? 'Экран сам не погаснет, пока идёт поездка.' : '';
+  const wl = $('#wl'); if (wl) wl.textContent = WAKE ? 'Экран сам не погаснет, пока идёт поездка.' : WAKE_ERR
+    ? 'Браузер не даёт держать экран включённым' + (WAKE_ERR === 'refused' ? ' (например, в режиме энергосбережения)' : '') + '. На время поездки поставьте Автоблокировку «Никогда» (Настройки → Экран и яркость) и не закрывайте эту страницу.'
+    : '';
   const m = TRIPV.map; if (!m) return;
   if (TRIPV.pts) {
     const seen = TRIPV.pts.length ? TRIPV.pts[TRIPV.pts.length - 1].t : 0;
@@ -1057,7 +1075,7 @@ async function screenSummary(id) {
     verdict = Math.abs(eo - ey) < 30 ? '<p class="verdict">Ничья: разница меньше 30 секунд</p>'
       : eo < ey ? `<p class="verdict good">Ближе наш прогноз, на ${F.minSec(ey - eo)}</p>` : `<p class="verdict bad">Ближе Яндекс, на ${F.minSec(eo - ey)}</p>`;
   }
-  const how = { arrived: 'Закончилась сама на финише', manual: 'Закончена вручную', cancelled: 'Отменена' }[t.endReason] || '';
+  const how = { arrived: 'Закончилась сама на финише', manual: 'Закончена вручную', cancelled: 'Отменена', timeout: 'Остановлена сама: шла слишком долго, в сравнение не идёт' }[t.endReason] || '';
   const jamS = T.jamSeconds(tr.jams);
   app.innerHTML = `${header('Итог поездки', '', { back: true })}
   <div class="sec"><h2>${esc(t.routeName)}${t.demo ? '<span class="badge">демо</span>' : ''}</h2><p class="small muted num">${F.dateTime(t.startMs)} · ${F.km(t.distanceM || 0)} · ${esc(t.carId)}</p></div>

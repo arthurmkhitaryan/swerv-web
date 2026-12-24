@@ -168,7 +168,26 @@ L.observe = function (t) {
  * Модель по готовым поездкам: trips = [{startMs, durationS, destLat, destLon, points:[{t,lat,lon,speed}] или obs, model?, weather?}].
  * Возвращает скорости участков, поправку на ошибки, множители условий, разовые и повторяющиеся замедления.
  */
-L.build = function (trips, extra) {
+/**
+ * 0.10: годится ли поездка для поправки. Не годятся поездки дольше 3 часов (её никто не остановил) и с паузами записи
+ * больше 5 минут или больше 30% времени (конец такой поездки — когда нажали «Закончить», а не когда приехали).
+ * gapS — секунды без GPS (веб: экран был выключен; Android 0.10 и сервер: gap_s).
+ */
+L.MAX_S = 3 * 3600;
+L.tripOk = t => t.ok !== false && t.endReason !== 'timeout' && t.durationS <= L.MAX_S && !(t.gapS > 300 || t.gapS > t.durationS * 0.3);
+/**
+ * 0.10: поправка по отношениям факт / время по карте: медиана, притянутая к 1,15, пока поездок мало (4 воображаемые
+ * поездки с 1,15 рядом с настоящими), в пределах 0,7–2,0. До 0.10 была простая медиана с потолком 2,5,
+ * и несколько битых поездок давали ×2,50 на всех маршрутах.
+ */
+L.K_PRIOR = 1.15;
+L.correction = function (ratios) {
+  if (ratios.length < 3) return L.K_PRIOR;
+  const med = median(ratios.map(r => Math.max(0.5, Math.min(3, r)))), n = ratios.length, w = 4;
+  return Math.max(0.7, Math.min(2, Math.exp((n * Math.log(med) + w * Math.log(L.K_PRIOR)) / (n + w))));
+};
+L.build = function (trips, extra, opts) {
+  const kSince = (opts && opts.kSince) || 0;
   const obs = [new Map(), new Map(), new Map(), new Map()], cells = new Set(), perTrip = [];
   for (const t of trips) {
     const ol = t.obs || L.observe(t); if (!ol) continue;
@@ -201,11 +220,11 @@ L.build = function (trips, extra) {
   const wdText = g => g.wds.size >= 4 && g.dc === 'wd' ? 'будням' : [...g.wds].sort().map(x => L.WD[x]).join(', ');
   const recurring = groups.filter(g => g.days.size >= 2).map(g => ({ when: wdText(g), h: g.h, lat: g.lat, lon: g.lon, days: g.days.size, venue: g.venue, ratio: g.ratio / g.n }));
   const oneOff = groups.filter(g => g.days.size < 2 && g.venue).map(g => ({ t: [...g.days][0], h: g.h, venue: g.venue, ratio: g.ratio / g.n }));
-  // Поправка на ошибки: факт / время по карте на старте, по последним 30 поездкам.
-  const fit = trips.filter(t => t.model && t.model.rawS > 30 && t.durationS > 30).sort((a, b) => a.startMs - b.startMs);
+  // Поправка на ошибки: факт / время по карте на старте, по последним 30 годным поездкам (0.10: без битых, после сброса).
+  const fit = trips.filter(t => t.model && t.model.rawS > 30 && t.durationS > 30 && L.tripOk(t) && t.startMs >= kSince).sort((a, b) => a.startMs - b.startMs);
   const ratio = t => t.durationS / t.model.rawS;
   const recent = fit.slice(-30).map(ratio);
-  const k = recent.length >= 3 ? Math.max(0.6, Math.min(2.5, median(recent))) : 1.15;
+  const k = L.correction(recent);
   const spread = recent.length >= 5 ? Math.max(1.1, Math.min(2, quant(recent, 0.9) / median(recent))) : 1.3;
   // Множители условий: свои, когда есть по 3 поездки с условием и без него, иначе стартовые.
   const factors = {};
